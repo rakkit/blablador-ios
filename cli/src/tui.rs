@@ -127,6 +127,9 @@ fn next_verb(last: &mut usize) -> &'static str {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
     Welcome,
+    /// A page of facts printed into the transcript (/context): drawn, not plain text, so the colours and
+    /// the grid survive, and every line stays selectable for copying like any other output.
+    Page,
     User,
     Answer,
     Thinking,
@@ -152,6 +155,8 @@ struct Item {
     verb: &'static str,
     /// Rows drawn for a width; dropped when the item changes.
     cache: Option<(u16, Vec<Row>)>,
+    /// Page: the panel to draw.
+    page: Option<std::sync::Arc<crate::picker::Panel>>,
 }
 
 impl Item {
@@ -167,6 +172,7 @@ impl Item {
             took: Duration::ZERO,
             verb: VERBS[0],
             cache: None,
+            page: None,
         }
     }
 
@@ -591,6 +597,13 @@ impl Screen {
     /// Plain output, such as a command's.
     pub fn say(&self, text: &str) {
         self.with(|s| s.push(Item::new(Kind::Output, clean(text))));
+    }
+
+    /// Prints a panel into the transcript instead of opening a window, so a script never waits on a key.
+    pub fn show_page(&self, page: crate::picker::Panel) {
+        let mut item = Item::new(Kind::Page, String::new());
+        item.page = Some(std::sync::Arc::new(page));
+        self.with(|s| s.push(item));
     }
 
     /// Everything but the header goes; for a new session.
@@ -1206,6 +1219,14 @@ fn render(item: &Item, width: usize, tick: usize) -> Vec<Row> {
             }
         }
         Kind::Output => rows.extend(wrapped(&item.text, width, ("", Style::default()), ("", Style::default()), Style::default())),
+        Kind::Page => {
+            if let Some(page) = &item.page {
+                for line in crate::picker::body_lines(page, width, false, None) {
+                    let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                    rows.push(Row { line, plain });
+                }
+            }
+        }
         Kind::Notice => rows.extend(wrapped(&item.text, width, ("  ", dim), ("  ", dim), dim)),
         Kind::Error => {
             rows.extend(wrapped(&item.text, width, ("✗ ", Style::default().fg(Color::Red)), ("  ", Style::default()), Style::default().fg(Color::Red)))
@@ -1693,7 +1714,7 @@ fn base64(data: &[u8]) -> String {
 }
 
 /// Copies to the clipboard: the system's tool where there is one, and OSC 52 for terminals over SSH.
-fn copy(text: &str) {
+pub fn copy(text: &str) {
     use std::process::{Command, Stdio};
     let tools: &[&[&str]] = if cfg!(target_os = "macos") {
         &[&["pbcopy"]]

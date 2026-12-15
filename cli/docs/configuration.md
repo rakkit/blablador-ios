@@ -101,16 +101,41 @@ Other safeguards:
 code on your machine, so until you run `bla trust` in it, only its `model`, `effort` and its `deny`/`ask` rules
 are read. Its hooks, plugins, skills, allow rules and endpoint are ignored.
 
+`/config` shows the settings in use, which file each came from and what an untrusted project had ignored, and
+changes the common ones in place — the permission mode, thinking effort, the step budgets and auto-compaction.
+Anything it changes is written to `~/.bla/settings.json` and applies to new chats; the rest of the file, and
+the settings below that are lists rather than choices, are edited by hand.
+
 | Setting | Meaning |
 |---|---|
 | `model`, `effort` | as the options |
 | `endpoint` | any OpenAI-compatible API (default Blablador); `allowInsecureHttp` for plain http elsewhere |
 | `maxSteps` | model requests per message (600) |
 | `goalMaxSteps` | model requests for one message that works on a `/goal`, which settles it with `goal_status` rather than running out (1000) |
-| `compactAt` | compact the conversation past this many characters (240000) |
+| `autoCompact` | summarise the conversation before it outgrows the window (`true`) |
+| `autoCompactWindow` | the budget it may fill, in **tokens**, or `"auto"` to follow whichever model is in use (`"auto"`) |
+| `autoCompactRatio` | what `auto` means: this share of the model's own window, the rest being room for the system prompt, the tools and the reply (`0.85`) |
+| `onModelSwitch` | when a switch leaves the conversation too big for the new model: `"trunc"` drops the oldest messages, `"compact"` summarises them into one. Both say what they did, and the session log keeps everything either way (`"trunc"`) |
+| `compactAt` | **superseded** by `autoCompactWindow`. It counted bytes and ignored the model, so the same number meant "never compact" on a small model and "compact constantly" on a large one. Still read, and converted as the bytes it was |
 | `permissions` | above |
 | `hooks` | [Hook events](plugins.md#hooks) |
 | `plugins` | `{"disabled": ["memory"], "external": [{"name": "x", "command": ["python3", "x.py"]}]}` |
 
 CLI settings and sessions live in `~/.bla` (or `BLA_HOME`): `settings.json`, `sessions/`, `skills/`, `memory/`, `plugins/`,
-`AGENTS.md` (instructions for every project) and `history`.
+`AGENTS.md` (instructions for every project), `history`, `stats.jsonl` and `tokens.json`.
+
+## Counting the context
+
+bla carries no tokeniser — DeepSeek, Qwen and Mistral each use a different one — so a token count is the
+endpoint's own `prompt_tokens` for everything it has already seen, plus an estimate of what has been added
+since. `/context` says which of the two you are looking at rather than presenting a guess as a measurement.
+
+The estimate's bytes-per-token ratio is **measured per model** and kept in `tokens.json`: German, CJK and
+dense code sit at very different ratios, and a fixed "about four characters a token" is wrong for most of
+them. Old samples are halved once they pile up, so a Blablador alias that starts pointing at another model
+is followed rather than outvoted by its own history. Delete the file to start the measurements again.
+
+`stats.jsonl` is an append-only line per request — when, which model, which session, tokens in and out — and a line for
+every rate limit bla was refused by. `/stats` and `/usage` read it. It is deliberately separate from the
+session logs: deleting a session keeps the totals, and compaction rewrites a session's history while these
+lines are never rewritten. Nothing in it leaves the machine. Delete the file to forget the history.

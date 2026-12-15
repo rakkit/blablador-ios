@@ -210,7 +210,7 @@ mod tests {
             return;
         }
         let cwd = std::env::temp_dir();
-        let session = Session { id: "s", cwd: &cwd, interactive: false };
+        let session = Session { id: "s", cwd: &cwd, interactive: false, measured: None, measured_at: 0 };
         let hooks = Hooks::new(&json!({
             "PreToolUse": [
                 {"matcher": "Bash", "hooks": [{"type": "command", "command": "grep -q 'rm -rf' && { echo 'no rm -rf' >&2; exit 2; } || exit 0"}]},

@@ -17,6 +17,10 @@ pub struct OpenAi {
     endpoint: String,
     key: String,
     agent: ureq::Agent,
+    /// Models that answered 400 or 422 while an effort was attached, and went through without it. Noted
+    /// so the wasted round-trip happens once rather than on every request, and so the pages can say the
+    /// effort is being ignored instead of showing a level that never leaves the machine.
+    no_effort: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl OpenAi {
@@ -31,7 +35,7 @@ impl OpenAi {
             return Err(format!("{endpoint} is not an http(s) address"));
         }
         let agent = crate::http::agent(Duration::from_secs(20), Some(SILENCE));
-        Ok(OpenAi { endpoint, key, agent })
+        Ok(OpenAi { endpoint, key, agent, no_effort: Default::default() })
     }
 
     /// The same, giving up after `silence` without a byte instead of `SILENCE` (the tests' short wait).
@@ -62,11 +66,22 @@ impl OpenAi {
         ) {
             Ok(r) => Ok(r),
             Err(crate::http::Failure::Status(code, r)) => {
+                // Read before the body is consumed: on a 429 this is the only thing the gateway tells us
+                // about its limits, since it sends no quota headers at all.
+                let retry = r.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
                 let text = crate::http::text(r).unwrap_or_default();
                 let message = serde_json::from_str::<Value>(&text)
                     .ok()
                     .and_then(|v| v["error"]["message"].as_str().or(v["detail"].as_str()).map(String::from))
                     .unwrap_or_else(|| crate::util::clip(&text, 300).to_string());
+                if code == 429 {
+                    let model = body["model"].as_str().unwrap_or_default();
+                    crate::stats::record_limit(model, retry);
+                    // Limits are counted per model, so say which one and for how long: the next thing the
+                    // user wants to know is whether a smaller model would go through right now.
+                    let wait = retry.map(|s| format!(" Try again in {s}s.")).unwrap_or_default();
+                    return Err(format!("Rate limit reached for {model}.{wait} ({message})"));
+                }
                 Err(format!("HTTP {code}: {message}"))
             }
             Err(e) => Err(e.to_string()),
@@ -182,6 +197,10 @@ impl StreamState {
 }
 
 impl Provider for OpenAi {
+    fn ignores_effort(&self, model: &str) -> bool {
+        self.no_effort.lock().unwrap().contains(model)
+    }
+
     fn name(&self) -> &str {
         "openai"
     }
@@ -196,7 +215,9 @@ impl Provider for OpenAi {
         if !request.tools.is_empty() {
             body["tools"] = Value::from(request.tools.to_vec());
         }
-        if let Some(effort) = request.effort {
+        // A model already known not to take an effort is not asked twice: the first refusal was enough.
+        let sent_effort = request.effort.filter(|_| !self.ignores_effort(request.model));
+        if let Some(effort) = sent_effort {
             if let (Some(b), Value::Object(extra)) = (body.as_object_mut(), effort_fields(effort)) {
                 b.extend(extra);
             }
@@ -204,12 +225,27 @@ impl Provider for OpenAi {
         // Servers that don't know an optional field answer 400; ask again without them.
         let response = match self.post("chat/completions", &body) {
             Err(e) if e.starts_with("HTTP 400") || e.starts_with("HTTP 422") => {
+                let had_effort = body.as_object().is_some_and(|b| b.contains_key("reasoning_effort"));
                 if let Some(b) = body.as_object_mut() {
-                    for key in ["stream_options", "reasoning_effort", "chat_template_kwargs"] {
+                    for key in ["reasoning_effort", "chat_template_kwargs"] {
                         b.remove(key);
                     }
                 }
-                self.post("chat/completions", &body)?
+                // Drop the effort alone first. Taking stream_options with it would cost the usage report,
+                // and with it the only exact token count there is.
+                match (had_effort, self.post("chat/completions", &body)) {
+                    (true, Ok(r)) => {
+                        self.no_effort.lock().unwrap().insert(request.model.to_string());
+                        r
+                    }
+                    (_, Ok(r)) => r,
+                    (_, Err(_)) => {
+                        if let Some(b) = body.as_object_mut() {
+                            b.remove("stream_options");
+                        }
+                        self.post("chat/completions", &body)?
+                    }
+                }
             }
             other => other?,
         };

@@ -338,7 +338,7 @@ mod tests {
         let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/plugins/guard/guard.py");
         let cwd = std::env::temp_dir();
         let plugin = External::start("guard", "", &["python3".into(), example.display().to_string()], &cwd).unwrap();
-        let session = Session { id: "s", cwd: &cwd, interactive: false };
+        let session = Session { id: "s", cwd: &cwd, interactive: false, measured: None, measured_at: 0 };
         let tools = plugin.tools();
         let count = tools.iter().find(|t| t.name() == "word_count").unwrap();
         let cancel = AtomicBool::new(false);

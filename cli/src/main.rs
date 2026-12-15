@@ -29,6 +29,9 @@ mod util;
 mod voice;
 mod app_chats;
 mod picker;
+mod tokens;
+mod stats;
+mod panel;
 
 use agent::Agent;
 use config::Settings;
@@ -686,22 +689,16 @@ fn serve(agent: &mut Agent, settings: &Settings, args: &Args) -> Result<(), Stri
     )
 }
 
-fn window_of(agent: &Agent) -> (u64, &'static str) {
-    let reported = agent.provider.context_length(&agent.model);
-    (context::resolve(&agent.model, reported), if reported.is_some() { "reported" } else { "estimated" })
-}
-
-/// 42358 -> "42,358".
-fn group(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(c);
+/// Splits `/model ID [EFFORT]`, where the id may itself contain spaces — Blablador's own names do, such as
+/// "01 - GPT-OSS-120b - an open model released by OpenAI in August 2025". Only a trailing word that really
+/// is an effort is taken as one; anything else belongs to the name, so picking such a model from `/model`
+/// no longer complains about the effort and no longer saves the first word as the whole id.
+fn model_and_effort(args: &str) -> (&str, Option<&str>) {
+    let args = args.trim();
+    match args.rsplit_once(char::is_whitespace) {
+        Some((name, last)) if EFFORTS.contains(&last) && !name.trim().is_empty() => (name.trim(), Some(last)),
+        _ => (args, None),
     }
-    out
 }
 
 const CHAT_HELP: &str = "/help         this list
@@ -709,8 +706,12 @@ const CHAT_HELP: &str = "/help         this list
 /sessions     recent sessions
 /resume [ID|WORDS]  pick or resume a conversation
 /rename [NAME]  name this session (--reset restores the automatic title)
-/status       show session, model and token counts
-/context      show how full the model's context window is
+/status       session, model, context and what has been used
+/context      print how full the model's context window is
+/config       see and change settings
+/autocompact  choose when the conversation is summarised
+/usage        rate limits bla has run into
+/stats        requests and tokens over time, by model
 /login        give or change the API key
 /model [ID [EFFORT]]  list the provider's models, or switch (shows its context size)
 /models       list the models
@@ -877,73 +878,20 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                         Err(e) => screen.error(&e),
                     }
                 }
-                "context" | "status" => {
-                    let (_, output) = screen.usage_counts();
-                    let (window, source) = window_of(agent);
-                    // What a request carries besides the conversation: the system prompt and every tool's schema.
-                    let system = agent.system_prompt().chars().count() as u64 / 4;
-                    let tools = serde_json::to_string(&agent.host.schemas()).map(|t| t.chars().count() as u64 / 4).unwrap_or(0);
-                    let messages = agent.session.estimated_tokens();
-                    let guess = system + tools + messages;
-                    let (used, how) = match &agent.session.usage {
-                        Some((model, n)) if *model == agent.model => (*n, "measured on the last request".to_string()),
-                        Some((model, _)) => (guess, format!("estimated; the last measurement was on {model}")),
-                        None => (guess, "estimated, about 4 characters a token".into()),
-                    };
-                    let mut context = vec![picker::Row::Pair("Window", format!("{} tokens ({source})", group(window)))];
-                    context.push(picker::Row::Pair("In context", format!("{} tokens ({how})", group(used))));
-                    if window > 0 {
-                        let fraction = (used as f64 / window as f64).min(1.0);
-                        context.push(picker::Row::Meter(fraction, format!("{:.1}%", fraction * 100.0)));
-                    }
-                    let breakdown = if name == "status" {
-                        // /status is one page: the three parts share a row.
-                        vec![picker::Row::Pair("Made of", format!("system ≈ {} · tools ≈ {} · messages ≈ {}", group(system), group(tools), group(messages)))]
+                "context" | "status" | "config" | "usage" | "stats" | "autocompact" => {
+                    // /context is plain output, so scripted and queued input never waits on a window.
+                    if name == "context" {
+                        screen.show_page(picker::Panel::simple("Context", panel::context_sections(agent, &settings)));
+                    } else if name == "autocompact" {
+                        screen.session_dialog(picker::Dialog::panel(panel::autocompact_page(agent, &settings)));
                     } else {
-                        vec![
-                            picker::Row::Pair("System", format!("≈ {} tokens: instructions, memory, skills", group(system))),
-                            picker::Row::Pair("Tools", format!("≈ {} tokens: definitions of the tools it can call", group(tools))),
-                            picker::Row::Pair("Messages", format!("≈ {} tokens: {} messages and tool results", group(messages), agent.session.messages.len())),
-                            picker::Row::Note("Every request sends all three. Drops after /compact.".into()),
-                        ]
-                    };
-                    context.extend(breakdown);
-                    let mut sections = Vec::new();
-                    if name == "status" {
+                        let (_, output) = screen.usage_counts();
                         let permissions = match (agent.host.immediate())("mode", "") {
                             Some(Ok(text)) => text.trim_start_matches("Permission mode:").trim().to_string(),
                             _ => "unavailable".into(),
                         };
-                        let project = config::project_root(&agent.session.cwd);
-                        let branch = plugins::context::git_branch(&agent.session.cwd).map(|b| format!(" · ⎇ {b}")).unwrap_or_default();
-                        let project_name = project.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                        sections.push(("Session".to_string(), vec![
-                            picker::Row::Pair("Name", agent.session.title()),
-                            picker::Row::Pair("ID", agent.session.id.clone()),
-                            picker::Row::Pair("Project", format!("{project_name}{branch}")),
-                            picker::Row::Pair("Folder", agent.session.cwd.display().to_string()),
-                        ]));
-                        sections.push(("Model".to_string(), vec![picker::Row::Pair(
-                            "Model", format!("{} · effort {}", agent.model, agent.effort.as_deref().unwrap_or("default")))]));
-                        sections.push(("Context".to_string(), context));
-                        sections.push(("Usage".to_string(), vec![
-                            picker::Row::Pair("Messages", format!("{} · {} output tokens since opening", agent.session.messages.len(), group(output))),
-                            picker::Row::Pair("Permissions", permissions),
-                        ]));
-                    } else {
-                        sections.push(("Model".to_string(), vec![
-                            picker::Row::Pair("Model", agent.model.clone()),
-                            picker::Row::Pair("Effort", agent.effort.clone().unwrap_or_else(|| "default".into())),
-                        ]));
-                        sections.push(("Context".to_string(), context));
-                    }
-                    let title = if name == "status" { "Session status" } else { "Context" };
-                    let panel = picker::Panel { title: title.into(), sections };
-                    // /context is plain output, so scripted and queued input never waits on a window.
-                    if name == "context" {
-                        screen.say(&panel.text());
-                    } else {
-                        screen.session_dialog(picker::Dialog::panel(panel));
+                        let page = panel::build(agent, &settings, output, &permissions).at(name);
+                        screen.session_dialog(picker::Dialog::panel(page));
                     }
                 }
                 "resume" => {
@@ -994,25 +942,23 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                     Err(e) => screen.error(&e),
                 },
                 // Clef answers typed questions about a situation, not messages: choosing it starts /decide.
-                "model" if blablador_models::kind(args.split_whitespace().next().unwrap_or("")) == blablador_models::Kind::Decision => {
+                "model" if blablador_models::kind(model_and_effort(args).0) == blablador_models::Kind::Decision => {
                     let (w, first) = decide::Wizard::start("");
                     wizard = Some(w);
                     screen.say(&format!("{} is a decision model, not a chat model; the chat stays on {}.\n\n{first}", decide::MODEL, agent.model));
                 }
-                "model" if !blablador_models::is_chat_capable(args.split_whitespace().next().unwrap_or("")) => screen.error(&format!(
-                    "{args} is for {}, not for chatting.",
-                    blablador_models::kind(args.split_whitespace().next().unwrap_or("")).name()
+                "model" if !blablador_models::is_chat_capable(model_and_effort(args).0) => screen.error(&format!(
+                    "{} is for {}, not for chatting.",
+                    model_and_effort(args).0,
+                    blablador_models::kind(model_and_effort(args).0).name()
                 )),
-                "model" if args.split_whitespace().nth(1).is_some_and(|e| !EFFORTS.contains(&e)) => {
-                    screen.error(&format!("Effort is one of {}.", EFFORTS.join(", ")))
-                }
                 "model" => {
-                    let mut words = args.split_whitespace();
-                    let args = words.next().unwrap_or_default();
-                    if let Some(e) = words.next() {
+                    let (args, effort) = model_and_effort(args);
+                    if let Some(e) = effort {
                         agent.effort = Some(e.into());
                         let _ = Settings::save_user("effort", serde_json::Value::from(e));
                     }
+                    let carried = panel::measure(agent).total;
                     agent.model = args.to_string();
                     let _ = Settings::save_user("model", serde_json::Value::from(args));
                     screen.set_info(&agent.model, agent.effort.as_deref(), &cwd);
@@ -1022,6 +968,39 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                         agent.effort.as_deref().unwrap_or("default"),
                         EFFORTS.join("|")
                     ));
+                    // A Blablador alias can point at a model with a much smaller window than the one just
+                    // left, so the conversation that fitted a moment ago may not fit now. Say so before the
+                    // next request fails, rather than after.
+                    let limit = settings.compact_limit(window);
+                    if carried > limit {
+                        screen.error(&format!(
+                            "This conversation is about {} tokens and {args} holds {} ({} once there is room for a reply).",
+                            util::group(carried), context::human(window), util::group(limit)
+                        ));
+                        if settings.on_model_switch == "compact" {
+                            match agent.compact_now() {
+                                Ok(n) => screen.notice(&format!("Summarised the first {n} messages into one.")),
+                                Err(e) => screen.error(&e),
+                            }
+                        } else {
+                            // Truncating: the oldest messages go, and the user is told how many, because
+                            // this cannot be undone in the conversation (the session log still has them).
+                            match agent.trim_now(limit) {
+                                0 => {
+                                    // Nothing to drop means the conversation was never the problem: the
+                                    // system prompt and the tool schemas alone are over the window, and
+                                    // no amount of dropping or summarising messages will change that.
+                                    let parts = panel::measure(agent);
+                                    screen.notice(&format!(
+                                        "The messages are only {} tokens — it is the system prompt and tool definitions ({}) that do not fit. \
+                                         Go back to a larger model, or turn plugins off to send fewer tools.",
+                                        util::group(parts.messages), util::group(parts.system + parts.tools)
+                                    ));
+                                }
+                                n => screen.notice(&format!("Dropped the oldest {n} messages to make it fit. They stay in the session log.")),
+                            }
+                        }
+                    }
                 }
                 "effort" if EFFORTS.contains(&args) => {
                     agent.effort = Some(args.into());

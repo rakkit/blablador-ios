@@ -53,6 +53,8 @@ The [command map](../../docs/commands.md) shows which spellings work in graphica
 | Start fresh or return to a conversation | `/new`, `/sessions`, `/resume` (a picker, or `/resume ID`) |
 | Name the session | `/rename NAME`, or `/rename --reset` for the automatic title |
 | See where the session stands | `/status` (session, model, context and permissions), `/context` (how full the window is) |
+| See or change settings | `/config` — each setting and which file it came from; `/autocompact` opens the window size directly |
+| See what has been spent | `/usage` (this session, and the rate limits bla has run into), `/stats` (a calendar of active days, and tokens a day by model) |
 | Inspect or change the model | `/models`, `/model ID`, `/effort` (a list of levels) or `/effort high` |
 | Change credentials without quitting | `/login` |
 | Attach a file or run a command yourself | `@path` or `!command`, whose output goes to the model |
@@ -64,6 +66,24 @@ The [command map](../../docs/commands.md) shows which spellings work in graphica
 | Summarize older messages | `/compact` |
 | Report a problem or suggest something | `/feedback` opens a GitHub issue with your version and platform filled in |
 | Stop the answer or quit | Esc or Ctrl-C to stop, Ctrl-C twice or Ctrl-D to quit |
+
+`/status`, `/config`, `/usage`, `/stats` and `/autocompact` are the same window opened at a different place,
+and the arrows drive it like a menu. They always act on whatever has focus, so nothing means two things:
+
+| Where you are | ← → | ↑ ↓ | Enter |
+| --- | --- | --- | --- |
+| The tab bar | previous, next page | ↓ goes down a row | goes down a row |
+| Overview / Models | pick one | up or down a row | down a row |
+| The date range | pick a period | up or down a row | down a row |
+| A row of the page | ← back up, → open a setting | move between rows, or scroll | open a setting |
+| A setting's choices | adjust the value | the same | apply and save |
+
+Each row of controls is its own step, so ↓ walks down through them and ↑ walks back. `Tab` and `1`–`4` jump
+straight to a page, `[`/`]` and `r` are shortcuts for those two rows, `/autocompact` opens the window scale on its own, `Ctrl+S` copies the page to the
+clipboard, and `Esc` steps out of a setting without saving, or closes the window.
+
+`/context` prints its page instead of opening a window, so it can be used in a script without anything
+waiting for a key.
 
 ### While the agent works
 

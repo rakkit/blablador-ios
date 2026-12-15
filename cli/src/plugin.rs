@@ -96,6 +96,10 @@ pub struct Session<'a> {
     pub id: &'a str,
     pub cwd: &'a Path,
     pub interactive: bool,
+    /// The endpoint's own token count for the first `measured_at` messages, when that measurement was
+    /// taken on the model now in use. Lets a plugin anchor a count instead of estimating all of it.
+    pub measured: Option<u64>,
+    pub measured_at: usize,
 }
 
 #[allow(dead_code)]

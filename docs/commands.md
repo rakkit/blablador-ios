@@ -29,7 +29,11 @@ plugins are enabled. `/system` is handled directly even though it is absent from
 | `/sessions` `/resume` | History | History | History | History | The CLI opens a picker of this project's sessions. Only the native Mac app has a [chat bridge](architecture/storage.md#interactive-cli-history-on-mac) with the CLI. |
 | `/rename` | History menu, toolbar pencil | — | History menu | History drawer | Names a session or chat. The CLI also tells the Mac app. |
 | `/feedback` | Settings > About "Send feedback", Help > "Send Feedback…" | Settings "Send feedback" link | Settings > About "Send feedback" | Settings > About "Send feedback" | Opens a GitHub issue prefilled with version and platform. The CLI also prints the address. Xbox has no equivalent. |
-| `/status` `/context` | — | — | — | — | CLI only: session, model and how full the context window is. |
+| `/status` `/context` | — | — | — | — | CLI only: session, model and where the context window has gone, drawn as a grid. `/context` prints into the transcript, so a script can read it and the lines can be selected; `/status` opens the panel on the same page. |
+| `/config` | Settings | Settings | Settings | Settings | CLI only as a panel: shows each setting, which file it came from, and what an untrusted project had ignored. The apps have their own settings screens. |
+| `/autocompact` | Automatic | Automatic | Automatic | Automatic | CLI only: choose the token budget before the conversation is summarised, or `auto` to follow the model. The apps compact on their own threshold and offer no control. |
+| `/usage` | — | — | — | — | CLI only: what this session has spent, the requests bla sent in the last minute, and the rate limits it was actually refused by. Blablador sends no quota headers, so what is left cannot be shown. |
+| `/stats` | — | — | — | — | CLI only: a calendar of active days and tokens a day per model, from a local ledger. The apps keep no such history. |
 | `/login` | Settings | Settings | Settings | Settings | Authenticate or replace a key. |
 | `/voice` | `/talk` | `/talk` | `/talk` | `/talk` | Live conversation. Audio engines and interruption rules differ. |
 | `/steer` | Steer button | — | Steer button | Steer button | CLI injects a message during the turn. The button stops the reply and sends the queued message. |

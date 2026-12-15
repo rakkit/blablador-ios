@@ -110,6 +110,16 @@ fn ago(when: f64) -> String {
     }
 }
 
+/// "3 min", "2 h": a gap in seconds, said as a person would.
+pub fn spell_duration(seconds: i64) -> String {
+    match seconds.max(0) as u64 {
+        0..=59 => "moments".into(),
+        60..=3599 => format!("{} min", seconds / 60),
+        3600..=86_399 => format!("{} h", seconds / 3600),
+        _ => format!("{} days", seconds / 86_400),
+    }
+}
+
 /// `~/.bla` holds the user's global settings, so it must not make the whole home folder one project.
 fn project_of(cwd: &Path) -> std::path::PathBuf {
     let root = crate::config::project_root(cwd);
@@ -136,28 +146,213 @@ pub struct Dialog {
     current: Option<String>,
     confirm_delete: Option<(String, String)>,
     panel: Option<Panel>,
+    /// Rolled when the panel opens, so the mascot is a different colour each time.
+    logo_color: ratatui::style::Color,
 }
 
-/// A read-only page of facts (/status, /context).
+pub type Sections = Vec<(String, Vec<Row>)>;
+
+/// One sub-tab. `periods` holds the same view worked out for each of [`crate::stats::PERIODS`], so
+/// cycling the date range with `r` never has to go back to the data.
+pub struct View {
+    pub name: String,
+    pub periods: Vec<Sections>,
+}
+
+impl View {
+    pub fn plain(sections: Sections) -> View {
+        View { name: String::new(), periods: vec![sections] }
+    }
+}
+
+pub struct Tab {
+    pub name: String,
+    pub views: Vec<View>,
+}
+
+impl Tab {
+    pub fn new(name: &str, sections: Sections) -> Tab {
+        Tab { name: name.into(), views: vec![View::plain(sections)] }
+    }
+}
+
+/// A setting the user can change from inside the panel.
+pub struct Setting {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub value: String,
+    /// What the option reads as, and the JSON written to `settings.json` when it is chosen.
+    pub options: Vec<(String, serde_json::Value)>,
+    pub help: String,
+}
+
+/// Which level of the menu the arrows belong to, so one set of keys drives the whole panel: the tab bar
+/// across the top, the rows under it, and the options of whichever row is open.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum Focus {
+    #[default]
+    Tabs,
+    /// The Overview/Models row of a page that has one.
+    Views,
+    /// The All time / Last 7 days / Last 30 days row.
+    Dates,
+    Body,
+    Options,
+}
+
+impl Focus {
+    /// Whether the highlighted row should look highlighted: only once the rows themselves have focus.
+    fn in_body(self) -> bool {
+        matches!(self, Focus::Body | Focus::Options)
+    }
+}
+
+/// A page of facts, in tabs (/status, /config, /usage, /stats and /context).
 pub struct Panel {
     pub title: String,
-    pub sections: Vec<(String, Vec<Row>)>,
+    pub tabs: Vec<Tab>,
+    pub tab: usize,
+    pub sub: usize,
+    pub period: usize,
+    /// Which settable row is highlighted, counted among the settable rows of the current view.
+    pub selected: usize,
+    pub scroll: usize,
+    /// The open option list for the highlighted setting.
+    pub choosing: Option<usize>,
+    pub focus: Focus,
+    pub notice: String,
 }
 
 impl Panel {
+    /// A single untabbed page, which is what `/context` prints.
+    pub fn simple(title: &str, sections: Sections) -> Panel {
+        Panel::tabbed(title, vec![Tab::new("", sections)])
+    }
+
+    pub fn tabbed(title: &str, tabs: Vec<Tab>) -> Panel {
+        Panel { title: title.into(), tabs, tab: 0, sub: 0, period: 0, selected: 0, scroll: 0, choosing: None, focus: Focus::Tabs, notice: String::new() }
+    }
+
+    /// Opens on the named tab, so `/config` and `/stats` land where the user asked.
+    pub fn at(mut self, name: &str) -> Panel {
+        if let Some(i) = self.tabs.iter().position(|t| t.name.eq_ignore_ascii_case(name)) {
+            self.tab = i;
+        }
+        self
+    }
+
+    /// Opens with one setting already picked out and its scale showing, for a command that names it
+    /// (`/autocompact`). Falls back to the page it is on if the setting is not there.
+    pub fn editing(mut self, key: &str) -> Panel {
+        for (tab, page) in self.tabs.iter().enumerate() {
+            for (sub, view) in page.views.iter().enumerate() {
+                let found = view.periods.first().into_iter().flatten().flat_map(|(_, rows)| rows).filter_map(|r| match r {
+                    Row::Set(s) => Some(s.key),
+                    _ => None,
+                });
+                if let Some(index) = found.enumerate().find(|(_, k)| *k == key).map(|(i, _)| i) {
+                    self.tab = tab;
+                    self.sub = sub;
+                    self.selected = index;
+                    let at = self.settings().get(index).and_then(|s| s.options.iter().position(|(t, _)| *t == s.value)).unwrap_or(0);
+                    self.choosing = Some(at);
+                    self.focus = Focus::Options;
+                    return self;
+                }
+            }
+        }
+        self
+    }
+
+    /// The levels this page actually has, top to bottom — and only the ones that are **controls**.
+    ///
+    /// Focus never rests on a line of text: a page of readings has nothing below its tab bar to operate,
+    /// so the arrows scroll it instead of lighting up a row that does nothing when pressed.
+    fn levels(&self) -> Vec<Focus> {
+        let mut out = vec![Focus::Tabs];
+        if self.tabs.get(self.tab).is_some_and(|t| t.views.len() > 1) {
+            out.push(Focus::Views);
+        }
+        if self.periodic() {
+            out.push(Focus::Dates);
+        }
+        if !self.settings().is_empty() {
+            out.push(Focus::Body);
+        }
+        out
+    }
+
+    /// Whether this page has anything to operate below its tab bar.
+    fn has_controls_below_tabs(&self) -> bool {
+        self.levels().len() > 1
+    }
+
+    /// The level above or below the one in use, stopping at either end.
+    fn step_level(&self, by: isize) -> Focus {
+        let levels = self.levels();
+        let at = levels.iter().position(|l| *l == self.focus).unwrap_or(0) as isize;
+        let next = (at + by).clamp(0, levels.len() as isize - 1) as usize;
+        levels[next]
+    }
+
+    pub fn current(&self) -> &Sections {
+        static EMPTY: std::sync::OnceLock<Sections> = std::sync::OnceLock::new();
+        self.tabs
+            .get(self.tab)
+            .and_then(|t| t.views.get(self.sub))
+            .and_then(|v| v.periods.get(self.period.min(v.periods.len().saturating_sub(1))))
+            .unwrap_or_else(|| EMPTY.get_or_init(Vec::new))
+    }
+
+    fn settings(&self) -> Vec<&Setting> {
+        self.current().iter().flat_map(|(_, rows)| rows).filter_map(|r| match r {
+            Row::Set(s) => Some(s),
+            _ => None,
+        }).collect()
+    }
+
+    /// Whether the date range applies here: only where more than one was worked out.
+    pub fn periodic(&self) -> bool {
+        self.tabs.get(self.tab).and_then(|t| t.views.get(self.sub)).is_some_and(|v| v.periods.len() > 1)
+    }
+
     /// The same page as plain lines, for output that must not take over the terminal.
     pub fn text(&self) -> String {
         let mut out = format!("{}\n{}", self.title, "─".repeat(46));
-        for (heading, rows) in &self.sections {
+        for (heading, rows) in self.current() {
             out += &format!("\n{heading}");
             for row in rows {
                 match row {
-                    Row::Pair(label, value) => out += &format!("\n  {label:<13}{value}"),
-                    Row::Meter(fraction, text) => {
-                        let filled = ((fraction * 24.0).round() as usize).min(24);
-                        out += &format!("\n  {}{} {text}", "█".repeat(filled), "░".repeat(24 - filled));
-                    }
+                    Row::Pair(label, value) => out += &format!("\n  {label:<13} {value}"),
                     Row::Note(text) => out += &format!("\n  {text}"),
+                    Row::Set(s) => out += &format!("\n  {:<13} {}", s.label, s.value),
+                    Row::Grid(pairs) => {
+                        for (label, value) in pairs {
+                            out += &format!("\n  {label}: {value}");
+                        }
+                    }
+                    Row::Heatmap(per_day) => {
+                        let peak = per_day.values().copied().max().unwrap_or(0);
+                        let days: String = per_day.values().map(|v| shade(*v, peak)).collect();
+                        out += &format!("\n  {days}");
+                    }
+                    Row::Series { title, series, ends } => {
+                        out += &format!("\n  {title}");
+                        for (model, points) in series {
+                            out += &format!("\n  {model}: {} tokens", crate::util::short(points.iter().sum::<u64>()));
+                        }
+                        if let [first, last] = &ends[..] {
+                            out += &format!("\n  {first} → {last}");
+                        }
+                    }
+                    Row::Blocks(blocks) => {
+                        out += &format!("\n  {}", blocks.headline);
+                        let bar: String = blocks.cells(50).iter().map(|t| t.mark()).collect();
+                        out += &format!("\n  [{bar}]");
+                        for (tone, text) in blocks.key() {
+                            out += &format!("\n  {} {text}", tone.mark());
+                        }
+                    }
                 }
             }
         }
@@ -165,11 +360,529 @@ impl Panel {
     }
 }
 
+/// Down from a control: to the next control if there is one, otherwise the page scrolls. Focus is never
+/// left sitting on a line of text that does nothing when operated.
+fn step_down(panel: &mut Panel) {
+    let next = panel.step_level(1);
+    if next == panel.focus {
+        panel.scroll += 1;
+    } else {
+        panel.focus = next;
+    }
+}
+
+/// The settings key of the n-th settable row of the view on screen.
+fn s_key(panel: &Panel, index: usize) -> String {
+    panel.settings().get(index).map(|s| s.key.to_string()).unwrap_or_default()
+}
+
+/// Shows the chosen option straight away, so the row does not have to be rebuilt from the file.
+fn set_value(panel: &mut Panel, index: usize, text: String) {
+    let (tab, sub, period) = (panel.tab, panel.sub, panel.period);
+    let Some(view) = panel.tabs.get_mut(tab).and_then(|t| t.views.get_mut(sub)) else { return };
+    let at = period.min(view.periods.len().saturating_sub(1));
+    let Some(sections) = view.periods.get_mut(at) else { return };
+    let mut seen = 0;
+    for (_, rows) in sections.iter_mut() {
+        for row in rows.iter_mut() {
+            if let Row::Set(setting) = row {
+                if seen == index {
+                    setting.value = text;
+                    return;
+                }
+                seen += 1;
+            }
+        }
+    }
+}
+
+/// The mascot's colours: each one readable on a white terminal and a black one.
+const LOGO_COLORS: [ratatui::style::Color; 6] = [
+    ratatui::style::Color::Cyan,
+    ratatui::style::Color::Magenta,
+    ratatui::style::Color::Blue,
+    ratatui::style::Color::Green,
+    ratatui::style::Color::Red,
+    ratatui::style::Color::LightBlue,
+];
+
+fn a_colour() -> ratatui::style::Color {
+    let n = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos() as usize).unwrap_or(0);
+    LOGO_COLORS[n % LOGO_COLORS.len()]
+}
+
+/// One row of tabs, the chosen one picked out.
+fn tab_bar(names: &[&str], chosen: usize, width: usize, focused: bool) -> ratatui::text::Line<'static> {
+    use ratatui::style::{Color, Modifier, Style};
+    use ratatui::text::{Line, Span};
+    let mut spans = vec![Span::raw(" ")];
+    // Too narrow for the names: just say where we are.
+    if names.iter().map(|n| n.chars().count() + 3).sum::<usize>() + 2 > width {
+        spans.push(Span::styled(
+            format!("{} ({}/{})", names.get(chosen).copied().unwrap_or_default(), chosen + 1, names.len()),
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        ));
+        return Line::from(spans);
+    }
+    for (i, name) in names.iter().enumerate() {
+        // The chosen tab is always marked; it is marked more strongly while the arrows belong to this bar,
+        // so there is never a doubt about what Left and Right are about to move.
+        let style = if i == chosen && focused {
+            Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+        } else if i == chosen {
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        spans.push(Span::styled(format!(" {name} "), style));
+        spans.push(Span::raw(" "));
+    }
+    Line::from(spans)
+}
+
+/// The rows of the page as drawn, shared by the panel window and the printed `/context`, so the two can
+/// never drift apart. `logo` is (width, height, lines already used) when the mascot is taking up the corner.
+pub fn body_lines(panel: &Panel, width: usize, roomy: bool, logo: Option<(usize, usize, usize)>) -> Vec<ratatui::text::Line<'static>> {
+    use ratatui::style::{Color, Modifier, Style};
+    use ratatui::text::{Line, Span};
+    let bold = Style::default().add_modifier(Modifier::BOLD);
+    let dim = Style::default().fg(Color::DarkGray);
+    let mut settable = 0usize;
+    let mut body: Vec<Line> = Vec::new();
+    for (heading, rows) in panel.current() {
+        if roomy {
+            body.push(Line::default());
+        }
+        if !heading.is_empty() {
+            body.push(Line::styled(format!(" {heading}"), bold));
+        }
+        for row in rows {
+            let avail = match logo {
+                Some((logo_width, logo_height, used)) if body.len() + used < logo_height => width.saturating_sub(logo_width + 3),
+                _ => width,
+            };
+            match row {
+                Row::Pair(label, value) => body.push(Line::from(vec![Span::styled(format!("   {label:<13} "), dim), Span::raw(clip(&plain(value), avail.saturating_sub(17)))])),
+                Row::Note(text) => body.extend(wrap(&plain(text), avail.saturating_sub(4)).into_iter().map(|part| Line::styled(format!("   {part}"), dim))),
+                Row::Blocks(blocks) => body.extend(block_lines(blocks, avail)),
+                Row::Grid(pairs) => body.extend(grid_lines(pairs, avail)),
+                Row::Heatmap(per_day) => body.extend(heatmap_lines(per_day, avail)),
+                Row::Series { title, series, ends } => body.extend(series_lines(title, series, ends, avail)),
+                Row::Set(setting) => {
+                    let here = settable;
+                    settable += 1;
+                    let on = here == panel.selected && panel.focus.in_body();
+                    let marker = if on { "❯ " } else { "  " };
+                    let label = Style::default().fg(if on { Color::Cyan } else { Color::Reset }).add_modifier(if on { Modifier::BOLD } else { Modifier::empty() });
+                    body.push(Line::from(vec![
+                        Span::styled(format!(" {marker}{:<30}", setting.label), label),
+                        Span::raw(clip(&plain(&setting.value), avail.saturating_sub(36))),
+                        Span::styled(if setting.options.is_empty() { "" } else { " ›" }, dim),
+                    ]));
+                    if on {
+                        if let Some(choice) = panel.choosing {
+                            body.extend(slider_lines(setting, choice, avail));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    body
+}
+
+/// A setting's choices laid out as a scale with a marker, rather than a list to scroll: the options are
+/// ordered (off to max, small window to large), so where a value sits among the others is the useful part.
+fn slider_lines(setting: &Setting, choice: usize, width: usize) -> Vec<ratatui::text::Line<'static>> {
+    use ratatui::style::{Color, Modifier, Style};
+    use ratatui::text::{Line, Span};
+    let dim = Style::default().fg(Color::DarkGray);
+    let accent = Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+    let mut lines = Vec::new();
+    if !setting.help.is_empty() {
+        for part in wrap(&setting.help, width.saturating_sub(8)) {
+            lines.push(Line::styled(format!("      {part}"), dim));
+        }
+    }
+    let marks: Vec<String> = setting.options.iter().map(|(t, _)| t.split_whitespace().next().unwrap_or(t).to_string()).collect();
+    let chosen = marks.get(choice).cloned().unwrap_or_default();
+    lines.push(Line::from(vec![Span::styled("      Set to: ", dim), Span::styled(chosen, accent)]));
+    // A scale the full width of the page, with the marker where the value sits along it: the useful part
+    // of a setting with an order to it is how far along it is, not its place in a list.
+    let room = width.saturating_sub(8).max(12);
+    let last = marks.len().saturating_sub(1);
+    let at = |i: usize| if last == 0 { 0 } else { i * (room - 1) / last };
+    let here = at(choice);
+    lines.push(Line::styled(format!("      {}▲{}", "─".repeat(here), "─".repeat(room - here - 1)), dim));
+    // Labels written under their own position on the scale. Where they would collide the lesser ones are
+    // dropped, but the ends and the one in use are always kept so the scale still reads.
+    let mut row: Vec<char> = vec![' '; room];
+    let mut taken: Vec<(usize, usize)> = Vec::new();
+    let mut order: Vec<usize> = vec![choice];
+    order.extend([0, last]);
+    order.extend(0..marks.len());
+    for i in order {
+        let Some(mark) = marks.get(i) else { continue };
+        let text: Vec<char> = mark.chars().collect();
+        let start = at(i).saturating_sub(text.len() / 2).min(room.saturating_sub(text.len()));
+        let span = (start, start + text.len());
+        if taken.iter().any(|(a, b)| span.0 < *b + 1 && *a < span.1 + 1) {
+            continue;
+        }
+        taken.push(span);
+        for (n, c) in text.iter().enumerate() {
+            row[start + n] = *c;
+        }
+    }
+    // The chosen label is picked out of the row by splitting it at that label's own span.
+    let (cut_a, cut_b) = taken.first().copied().unwrap_or((0, 0));
+    let text: String = row.iter().collect();
+    lines.push(Line::from(vec![
+        Span::raw("      "),
+        Span::styled(text.chars().take(cut_a).collect::<String>(), dim),
+        Span::styled(text.chars().skip(cut_a).take(cut_b - cut_a).collect::<String>(), accent),
+        Span::styled(text.chars().skip(cut_b).collect::<String>(), dim),
+    ]));
+    lines.push(Line::styled("      ←/→ to adjust · Enter to apply · Esc to cancel", dim));
+    lines
+}
+
+/// Breaks text into lines no wider than `width`, on spaces.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width.max(10) {
+            out.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        out.push(line);
+    }
+    out
+}
+
+/// The context window as a grid of cells with a key beside it, so "where did my window go" is one look
+/// rather than a column of numbers to add up. Wide terminals put the key to the right of the grid.
+fn block_lines(blocks: &Blocks, width: usize) -> Vec<ratatui::text::Line<'static>> {
+    use ratatui::style::{Modifier, Style};
+    use ratatui::text::{Line, Span};
+    let key = blocks.key();
+    // Each cell is drawn two columns wide so the grid reads as squares rather than a solid bar.
+    let (columns, rows) = if width >= 92 { (25, 4) } else if width >= 56 { (20, 5) } else { (10, 10) };
+    let beside = width >= columns * 2 + 42;
+    let cells = blocks.cells(columns * rows);
+    let mut lines = vec![Line::from(vec![Span::styled(format!("   {}", blocks.headline), Style::default().add_modifier(Modifier::BOLD))])];
+    for row in 0..rows {
+        let mut spans = vec![Span::raw("   ")];
+        for column in 0..columns {
+            let tone = cells.get(row * columns + column).copied().unwrap_or(Tone::Free);
+            spans.push(Span::styled("■ ", Style::default().fg(tone.color())));
+        }
+        // The key sits level with the first rows of the grid when there is room for both.
+        if beside {
+            if let Some((tone, text)) = key.get(row) {
+                spans.push(Span::styled("  ■ ", Style::default().fg(tone.color())));
+                spans.push(Span::raw(text.clone()));
+            }
+        }
+        lines.push(Line::from(spans));
+    }
+    // A key longer than the grid is tall carries on under the key column, not back at the margin.
+    let rest = if beside { key.len().min(rows) } else { 0 };
+    let indent = if beside { " ".repeat(columns * 2 + 3) } else { String::new() };
+    for (tone, text) in key.into_iter().skip(rest) {
+        lines.push(Line::from(vec![Span::raw(indent.clone()), Span::styled("  ■ ", Style::default().fg(tone.color())), Span::raw(text)]));
+    }
+    lines
+}
+
+/// Five shades for a density, lightest first: the key under the heatmap spells them out.
+const SHADES: [char; 5] = ['·', '░', '▒', '▓', '█'];
+
+fn shade(value: u64, peak: u64) -> char {
+    if value == 0 || peak == 0 {
+        return SHADES[0];
+    }
+    // Quarters of the peak, so one enormous day cannot wash the rest out to nothing.
+    let step = ((value as f64 / peak as f64) * 4.0).ceil() as usize;
+    SHADES[step.clamp(1, 4)]
+}
+
+/// A calendar of days, weeks running down and months across, as a contribution graph does. Days with
+/// nothing on them keep their place, which is the point: the gaps are as informative as the marks.
+fn heatmap_lines(per_day: &std::collections::BTreeMap<i64, u64>, width: usize) -> Vec<ratatui::text::Line<'static>> {
+    use ratatui::style::{Color, Style};
+    use ratatui::text::{Line, Span};
+    let dim = Style::default().fg(Color::DarkGray);
+    let mark = Style::default().fg(Color::Cyan);
+    let Some((first, last)) = per_day.keys().next().zip(per_day.keys().next_back()) else {
+        return vec![Line::styled("   Nothing recorded yet.", dim)];
+    };
+    let peak = per_day.values().copied().max().unwrap_or(0);
+    // 1970-01-01 was a Thursday, so this lands Monday at the top of each column.
+    let weekday = |d: i64| (d + 3).rem_euclid(7) as usize;
+    let start = first - weekday(*first) as i64;
+    let weeks = (((last - start) / 7) + 1).max(1) as usize;
+    let room = width.saturating_sub(8).max(10);
+    let weeks = weeks.min(room);
+    let start = last - (weeks as i64 * 7) + 1 + (6 - weekday(*last)) as i64;
+    let mut lines = Vec::new();
+    // Month names above the week they begin in.
+    // The first column always says which month it is, and every change of month after it is marked.
+    // Keying off "the week containing the 1st" alone left a short history with no month on the axis at all.
+    const MONTHS: [&str; 13] = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let month_of = |w: usize| crate::util::civil((start + w as i64 * 7) * 86_400).1 as usize;
+    let mut header: Vec<char> = Vec::new();
+    for w in 0..weeks {
+        if w > 0 && month_of(w) == month_of(w - 1) {
+            continue;
+        }
+        // A name is written where its month begins, nudged right if the previous one is still there.
+        // A month or two slightly out of place reads better than a month missing from the axis.
+        let at = header.len().max(w);
+        if at >= weeks {
+            continue;
+        }
+        header.resize(at, ' ');
+        header.extend(MONTHS[month_of(w)].chars());
+    }
+    lines.push(Line::styled(format!("      {}", header.iter().collect::<String>()), dim));
+    for row in 0..7 {
+        let label = match row {
+            0 => "Mon ",
+            2 => "Wed ",
+            4 => "Fri ",
+            6 => "Sun ",
+            _ => "    ",
+        };
+        let mut spans = vec![Span::styled(format!("  {label}"), dim)];
+        let cells: String = (0..weeks).map(|w| shade(per_day.get(&(start + w as i64 * 7 + row)).copied().unwrap_or(0), peak)).collect();
+        spans.push(Span::styled(cells, mark));
+        lines.push(Line::from(spans));
+    }
+    let key: String = SHADES.iter().skip(1).collect();
+    lines.push(Line::from(vec![
+        Span::styled("      Less ", dim),
+        Span::styled(key, mark),
+        Span::styled(" More", dim),
+    ]));
+    lines
+}
+
+/// Colours for the model series, in the order the models are listed.
+const SERIES_COLORS: [ratatui::style::Color; 5] = [
+    ratatui::style::Color::Cyan,
+    ratatui::style::Color::Green,
+    ratatui::style::Color::Yellow,
+    ratatui::style::Color::Magenta,
+    ratatui::style::Color::Blue,
+];
+
+/// A line chart of several models over the same days: a scale down the left, one coloured line each,
+/// the dates under it and a key below that.
+fn series_lines(title: &str, series: &[(String, Vec<u64>)], ends: &[String], width: usize) -> Vec<ratatui::text::Line<'static>> {
+    use ratatui::style::{Color, Modifier, Style};
+    use ratatui::text::{Line, Span};
+    const HEIGHT: usize = 8;
+    let dim = Style::default().fg(Color::DarkGray);
+    let peak = series.iter().flat_map(|(_, p)| p.iter()).copied().max().unwrap_or(0);
+    if peak == 0 {
+        return vec![Line::styled("   Nothing recorded yet.", dim)];
+    }
+    let at_row = |row: usize| peak * (HEIGHT - row) as u64 / HEIGHT as u64;
+    let gutter = (0..=HEIGHT).map(|r| crate::util::short(at_row(r)).chars().count()).max().unwrap_or(4);
+    let room = width.saturating_sub(gutter + 7).clamp(10, 120);
+    // The days are fitted to the columns either way: squeezed when there are more days than columns —
+    // each column keeping the busiest day it covers, so a spike is never averaged away — and stretched
+    // when there are fewer, so a short period still uses the whole chart instead of a corner of it.
+    let fit = |points: &[u64]| -> Vec<u64> {
+        if points.is_empty() {
+            return vec![0; room];
+        }
+        if points.len() >= room {
+            return (0..room)
+                .map(|c| {
+                    let (from, to) = (c * points.len() / room, ((c + 1) * points.len() / room).max(c * points.len() / room + 1));
+                    points[from..to.min(points.len())].iter().copied().max().unwrap_or(0)
+                })
+                .collect();
+        }
+        (0..room).map(|c| points[c * points.len() / room]).collect()
+    };
+    // Each cell remembers which series drew it, so the lines keep their colours where they cross.
+    let mut grid: Vec<Vec<Option<(char, usize)>>> = vec![vec![None; room]; HEIGHT + 1];
+    for (i, (_, points)) in series.iter().enumerate() {
+        let points = fit(points);
+        let row_of = |v: u64| HEIGHT - ((v as f64 / peak as f64) * HEIGHT as f64).round() as usize;
+        let mut previous: Option<usize> = None;
+        for (x, value) in points.iter().enumerate().take(room) {
+            let y = row_of(*value).min(HEIGHT);
+            // The climb or fall between two days, so the line is continuous rather than a row of dots.
+            if let Some(p) = previous {
+                for y in p.min(y)..=p.max(y) {
+                    grid[y][x].get_or_insert(('│', i));
+                }
+            }
+            grid[y][x] = Some(('─', i));
+            previous = Some(y);
+        }
+    }
+    let mut lines = vec![Line::styled(format!("   {title}"), Style::default().add_modifier(Modifier::BOLD))];
+    for (row, cells) in grid.iter().enumerate() {
+        let mut spans = vec![
+            Span::styled(format!("   {:>gutter$} ", crate::util::short(at_row(row))), dim),
+            Span::styled(if row == HEIGHT { "└" } else { "┤" }, dim),
+        ];
+        for cell in cells {
+            match cell {
+                Some((c, i)) => spans.push(Span::styled(c.to_string(), Style::default().fg(SERIES_COLORS[i % SERIES_COLORS.len()]))),
+                None if row == HEIGHT => spans.push(Span::styled("─", dim)),
+                None => spans.push(Span::raw(" ")),
+            }
+        }
+        lines.push(Line::from(spans));
+    }
+    if let [first, last] = ends {
+        let pad = room.saturating_sub(first.chars().count() + last.chars().count());
+        lines.push(Line::styled(format!("   {:>gutter$}  {first}{}{last}", "", " ".repeat(pad)), dim));
+    }
+    // The key, on as many lines as it takes.
+    let mut spans = vec![Span::raw("   ")];
+    for (i, (model, _)) in series.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(" · ", dim));
+        }
+        spans.push(Span::styled("● ", Style::default().fg(SERIES_COLORS[i % SERIES_COLORS.len()])));
+        spans.push(Span::raw(model.clone()));
+    }
+    lines.push(Line::from(spans));
+    lines
+}
+
+/// Facts two to a line, so a page of them reads as a table rather than a long column.
+fn grid_lines(pairs: &[(String, String)], width: usize) -> Vec<ratatui::text::Line<'static>> {
+    use ratatui::style::{Color, Style};
+    use ratatui::text::{Line, Span};
+    let dim = Style::default().fg(Color::DarkGray);
+    let label_room = pairs.iter().map(|(l, _)| l.chars().count()).max().unwrap_or(0).min(20) + 2;
+    let value_room = pairs.iter().map(|(_, v)| v.chars().count()).max().unwrap_or(0);
+    // Two columns only when both fit whole. Squeezing them in and cutting the ends with an ellipsis
+    // loses the numbers, which are the only reason the page exists.
+    let room = width.saturating_sub(4);
+    let wanted = label_room + value_room + 3;
+    let columns = if room >= wanted * 2 { 2 } else { 1 };
+    let cell = room / columns;
+    let mut lines = Vec::new();
+    for row in pairs.chunks(columns) {
+        let mut spans = vec![Span::raw("   ")];
+        for (label, value) in row {
+            spans.push(Span::styled(format!("{:<label_room$}", format!("{label}:")), dim));
+            spans.push(Span::raw(format!("{:<width$}", clip(value, cell - label_room), width = cell - label_room)));
+        }
+        lines.push(Line::from(spans));
+    }
+    lines
+}
+
 pub enum Row {
     Pair(&'static str, String),
-    /// Fraction of the window used, and the text beside the bar.
-    Meter(f64, String),
     Note(String),
+    /// A setting the panel can change.
+    Set(Setting),
+    /// Facts side by side, two to a line.
+    Grid(Vec<(String, String)>),
+    /// A year of days as a calendar of densities, like a contribution graph.
+    Heatmap(std::collections::BTreeMap<i64, u64>),
+    /// One line per model over the same run of days, with the ends labelled.
+    Series { title: String, series: Vec<(String, Vec<u64>)>, ends: Vec<String> },
+    /// The context window drawn as a grid, one cell per hundredth, with a legend.
+    Blocks(Blocks),
+}
+
+/// What a slice of the context window is, which decides its colour and its place in the key.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Tone {
+    System,
+    Tools,
+    Messages,
+    Free,
+    Buffer,
+}
+
+impl Tone {
+    /// The same slice without colour, for copied or piped output.
+    fn mark(self) -> char {
+        match self {
+            Tone::System => 'S',
+            Tone::Tools => 'T',
+            Tone::Messages => 'M',
+            Tone::Free => '·',
+            Tone::Buffer => 'c',
+        }
+    }
+
+    fn color(self) -> ratatui::style::Color {
+        use ratatui::style::Color;
+        match self {
+            Tone::System => Color::Cyan,
+            Tone::Tools => Color::Blue,
+            Tone::Messages => Color::Green,
+            Tone::Free => Color::DarkGray,
+            Tone::Buffer => Color::Yellow,
+        }
+    }
+}
+
+pub struct Slice {
+    pub label: String,
+    pub tokens: u64,
+    pub tone: Tone,
+}
+
+/// The context window as a picture: every cell is a hundredth of what the model can hold.
+pub struct Blocks {
+    pub headline: String,
+    pub window: u64,
+    pub slices: Vec<Slice>,
+}
+
+impl Blocks {
+    /// One cell per hundredth of the window, each slice taking as many as it has earned. A slice with
+    /// anything in it gets at least one cell, so a small but real part never disappears entirely.
+    fn cells(&self, total: usize) -> Vec<Tone> {
+        let mut out = Vec::with_capacity(total);
+        if self.window == 0 {
+            return out;
+        }
+        for slice in &self.slices {
+            let exact = slice.tokens as f64 / self.window as f64 * total as f64;
+            let want = if slice.tokens > 0 { exact.round().max(1.0) as usize } else { 0 };
+            for _ in 0..want.min(total.saturating_sub(out.len())) {
+                out.push(slice.tone);
+            }
+        }
+        while out.len() < total {
+            out.push(Tone::Free);
+        }
+        out.truncate(total);
+        out
+    }
+
+    fn key(&self) -> Vec<(Tone, String)> {
+        self.slices
+            .iter()
+            .filter(|s| s.tokens > 0 || s.tone == Tone::Free)
+            .map(|s| {
+                let share = if self.window == 0 { 0.0 } else { s.tokens as f64 / self.window as f64 * 100.0 };
+                (s.tone, format!("{:<18}{:>8}  {:>5.1}%", s.label, crate::util::short(s.tokens), share))
+            })
+            .collect()
+    }
 }
 
 pub enum Action {
@@ -198,7 +911,7 @@ impl Dialog {
     }
 
     pub fn panel(panel: Panel) -> Self {
-        Self { panel: Some(panel), ..Default::default() }
+        Self { panel: Some(panel), logo_color: a_colour(), ..Default::default() }
     }
 
     pub fn rename(title: String) -> Self {
@@ -229,36 +942,93 @@ impl Dialog {
             let logo = crate::tui::SMALL_LOGO;
             let logo_width = logo[0].chars().count();
             // The mascot sits top right when there is room, and the first rows give way to it.
-            let show_logo = width >= logo_width + 60 && height >= 14;
-            let roomy = height >= 26;
-            let top_rule = if show_logo { Line::styled("─".repeat(width.saturating_sub(logo_width + 3)), dim) } else { rule.clone() };
-            let mut lines = vec![Line::styled(format!(" {}", panel.title), accent), top_rule];
-            for (heading, rows) in &panel.sections {
-                if roomy {
-                    lines.push(Line::default());
-                }
-                lines.push(Line::styled(format!(" {heading}"), bold));
-                for row in rows {
-                    let avail = if show_logo && lines.len() < logo.len() { width.saturating_sub(logo_width + 3) } else { width };
-                    lines.push(match row {
-                        Row::Pair(label, value) => Line::from(vec![Span::styled(format!("   {label:<13}"), dim), Span::raw(clip(&plain(value), avail.saturating_sub(16)))]),
-                        Row::Meter(fraction, text) => {
-                            let cells = (avail.saturating_sub(20)).clamp(10, 40);
-                            let filled = ((fraction * cells as f64).round() as usize).min(cells);
-                            let color = if *fraction < 0.6 { Color::Green } else if *fraction < 0.85 { Color::Yellow } else { Color::Red };
-                            Line::from(vec![Span::raw("   "), Span::styled("█".repeat(filled), Style::default().fg(color)), Span::styled("░".repeat(cells - filled), dim), Span::raw(format!(" {text}"))])
-                        }
-                        Row::Note(text) => Line::styled(format!("   {}", clip(&plain(text), avail.saturating_sub(4))), dim),
-                    });
+            // A page with a chart on it gives the chart the whole width: the mascot is decoration, and a
+            // calendar or an axis squeezed into what is left of the line reads badly.
+            let wide = panel.current().iter().flat_map(|(_, rows)| rows).any(|r| matches!(r, Row::Heatmap(_) | Row::Series { .. }));
+            let show_logo = width >= logo_width + 60 && height >= 16 && !wide;
+            let tabbed = panel.tabs.len() > 1;
+            let roomy = height >= 20;
+            let mut lines = Vec::new();
+            // The tabs are the heading when there are tabs; repeating the panel's name above them wastes
+            // the one line a short terminal can least spare.
+            if tabbed {
+                lines.push(tab_bar(&panel.tabs.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), panel.tab, width, panel.focus == Focus::Tabs));
+            } else {
+                lines.push(Line::styled(format!(" {}", panel.title), accent));
+            }
+            // With the mascot in the corner the rule would run into it, so it waits until the picture ends.
+            if !show_logo {
+                lines.push(rule.clone());
+            }
+            if let Some(tab) = panel.tabs.get(panel.tab) {
+                if tab.views.len() > 1 {
+                    lines.push(tab_bar(&tab.views.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), panel.sub, width, panel.focus == Focus::Views));
                 }
             }
+            if panel.periodic() {
+                let names: Vec<&str> = crate::stats::PERIODS.iter().map(|(n, _)| *n).collect();
+                lines.push(tab_bar(&names, panel.period, width, panel.focus == Focus::Dates));
+            }
+            let body = body_lines(panel, width, roomy, if show_logo { Some((logo_width, logo.len(), lines.len())) } else { None });
+            // Keep the highlighted row on screen without letting the view run off the end.
+            let room = height.saturating_sub(lines.len() + 2);
+            let scroll = panel.scroll.min(body.len().saturating_sub(room.max(1)));
+            lines.extend(body.into_iter().skip(scroll).take(room));
             lines.truncate(height.saturating_sub(2));
             lines.resize(height.saturating_sub(2), Line::default());
             lines.push(rule);
-            lines.push(hints(&[("Esc", "Close")]));
+            // The footer says what the arrows do *here*, because that changes with the level.
+            let mut keys: Vec<(&str, &str)> = Vec::new();
+            let has_settings = !panel.settings().is_empty();
+            match panel.focus {
+                Focus::Options => {
+                    keys.push(("←→", "Adjust"));
+                    keys.push(("Enter", "Apply"));
+                    keys.push(("Esc", "Cancel"));
+                }
+                Focus::Body => {
+                    keys.push(("↑↓", if has_settings { "Move" } else { "Scroll" }));
+                    if has_settings {
+                        keys.push(("→", "Change"));
+                    }
+                    keys.push(("←", "Back"));
+                }
+                Focus::Tabs => {
+                    if tabbed {
+                        keys.push(("←→", "Section"));
+                    }
+                    keys.push(("↑↓", if panel.has_controls_below_tabs() { "Down" } else { "Scroll" }));
+                }
+                Focus::Views => {
+                    keys.push(("←→", "View"));
+                    keys.push(("↑↓", "Move"));
+                }
+                Focus::Dates => {
+                    keys.push(("←→", "Period"));
+                    keys.push(("↑↓", "Move"));
+                }
+            }
+            if panel.focus != Focus::Options {
+                keys.push(("Ctrl+S", "Copy"));
+            }
+            if panel.focus != Focus::Options {
+                if panel.tabs.get(panel.tab).is_some_and(|t| t.views.len() > 1) && panel.focus != Focus::Views {
+                    keys.push(("[ ]", "View"));
+                }
+                if panel.periodic() && panel.focus != Focus::Dates {
+                    keys.push(("r", "Dates"));
+                }
+                keys.push(("Esc", "Close"));
+            }
+            if panel.notice.is_empty() {
+                lines.push(hints(&keys));
+            } else {
+                lines.push(Line::styled(format!(" {}", panel.notice), Style::default().fg(Color::Green)));
+            }
             frame.render_widget(Paragraph::new(lines), area);
             if show_logo {
-                let picture: Vec<Line> = logo.iter().map(|l| Line::styled(*l, Style::default().fg(Color::Cyan))).collect();
+                // A different colour each time it is opened: the mascot has no job but to be looked at.
+                let picture: Vec<Line> = logo.iter().map(|l| Line::styled(*l, Style::default().fg(self.logo_color))).collect();
                 let place = ratatui::layout::Rect { x: area.x + (width - logo_width - 2) as u16, y: area.y, width: logo_width as u16, height: logo.len() as u16 };
                 frame.render_widget(Paragraph::new(picture), place);
             }
@@ -373,15 +1143,171 @@ impl Dialog {
         }
     }
 
+    /// Keys for the tabbed panel, as a menu with levels rather than one flat set of shortcuts.
+    ///
+    /// The arrows always act on whatever has focus: the tab bar across the top, the rows under it, or the
+    /// options of the row that is open. Right steps in, left steps back out, and Enter applies. That way
+    /// the same four keys reach everything, and left can never throw you to another tab while you are
+    /// trying to change a value — which is what happens when the arrows mean two things at once.
+    fn panel_key(&mut self, key: event::KeyEvent, ctrl: bool) -> Action {
+        let Some(panel) = &mut self.panel else { return Action::Stay };
+        panel.notice.clear();
+        let settings = panel.settings().len();
+        let subs = panel.tabs.get(panel.tab).map(|t| t.views.len()).unwrap_or(1);
+        let go_to_tab = |panel: &mut Panel, want: usize| {
+            panel.tab = want % panel.tabs.len().max(1);
+            panel.sub = 0;
+            panel.selected = 0;
+            panel.scroll = 0;
+            panel.choosing = None;
+        };
+        // Shortcuts that work at any level: they name what they do, so they cannot be ambiguous.
+        match key.code {
+            KeyCode::Char('c') if ctrl => return Action::Close,
+            // A panel of numbers is worth nothing if they cannot be pasted into a message or an issue.
+            KeyCode::Char('s') if ctrl => {
+                crate::tui::copy(&panel.text());
+                panel.notice = "This page copied to the clipboard.".into();
+                return Action::Stay;
+            }
+            KeyCode::Char('q') if panel.focus != Focus::Options => return Action::Close,
+            KeyCode::Tab => {
+                go_to_tab(panel, panel.tab + 1);
+                return Action::Stay;
+            }
+            KeyCode::BackTab => {
+                go_to_tab(panel, panel.tab + panel.tabs.len().saturating_sub(1));
+                return Action::Stay;
+            }
+            KeyCode::Char(c @ '1'..='9') if panel.focus != Focus::Options => {
+                let want = c as usize - '1' as usize;
+                if want < panel.tabs.len() {
+                    go_to_tab(panel, want);
+                }
+                return Action::Stay;
+            }
+            KeyCode::Char('[') if panel.focus != Focus::Options => {
+                panel.sub = (panel.sub + subs.saturating_sub(1)) % subs.max(1);
+                panel.selected = 0;
+                return Action::Stay;
+            }
+            KeyCode::Char(']') if panel.focus != Focus::Options => {
+                panel.sub = (panel.sub + 1) % subs.max(1);
+                panel.selected = 0;
+                return Action::Stay;
+            }
+            KeyCode::Char('r') if panel.focus != Focus::Options && panel.periodic() => {
+                panel.period = (panel.period + 1) % crate::stats::PERIODS.len();
+                return Action::Stay;
+            }
+            _ => {}
+        }
+        match panel.focus {
+            // The options of one setting. The arrows move along its scale; nothing is written until Enter.
+            Focus::Options => {
+                let choice = panel.choosing.unwrap_or(0);
+                let options = panel.settings().get(panel.selected).map(|s| s.options.len()).unwrap_or(0);
+                match key.code {
+                    KeyCode::Left | KeyCode::Up => panel.choosing = Some(choice.saturating_sub(1)),
+                    KeyCode::Right | KeyCode::Down => panel.choosing = Some((choice + 1).min(options.saturating_sub(1))),
+                    KeyCode::Home => panel.choosing = Some(0),
+                    KeyCode::End => panel.choosing = Some(options.saturating_sub(1)),
+                    KeyCode::Esc => {
+                        panel.choosing = None;
+                        panel.focus = Focus::Body;
+                    }
+                    KeyCode::Enter => {
+                        let chosen = panel
+                            .settings()
+                            .get(panel.selected)
+                            .and_then(|s| s.options.get(choice).cloned())
+                            .map(|(text, value)| (s_key(panel, panel.selected), text, value));
+                        if let Some((key_name, text, value)) = chosen {
+                            match crate::config::Settings::save_user(&key_name, value) {
+                                Ok(()) => {
+                                    set_value(panel, panel.selected, text);
+                                    panel.notice = "Saved to your settings. New chats pick it up.".into();
+                                }
+                                Err(reason) => panel.notice = reason,
+                            }
+                        }
+                        panel.choosing = None;
+                        panel.focus = Focus::Body;
+                    }
+                    _ => {}
+                }
+            }
+            // The settings rows. This level only exists where there are settings to land on.
+            Focus::Body => match key.code {
+                KeyCode::Esc => return Action::Close,
+                KeyCode::Up if panel.selected == 0 => panel.focus = panel.step_level(-1),
+                KeyCode::Up => panel.selected -= 1,
+                KeyCode::Down if panel.selected + 1 < settings => panel.selected += 1,
+                // Past the last setting there is nothing more to choose, so the page moves instead.
+                KeyCode::Down => panel.scroll += 1,
+                KeyCode::PageUp => panel.scroll = panel.scroll.saturating_sub(10),
+                KeyCode::PageDown => panel.scroll += 10,
+                KeyCode::Left => panel.focus = panel.step_level(-1),
+                KeyCode::Right | KeyCode::Enter => {
+                    if panel.settings().get(panel.selected).is_some_and(|s| !s.options.is_empty()) {
+                        // Opens on whatever is set now, so stepping in and straight out changes nothing.
+                        let at = panel.settings().get(panel.selected).and_then(|s| s.options.iter().position(|(t, _)| *t == s.value)).unwrap_or(0);
+                        panel.choosing = Some(at);
+                        panel.focus = Focus::Options;
+                    }
+                }
+                _ => {}
+            },
+            // The Overview/Models row: left and right pick one, down goes to the next control.
+            Focus::Views => match key.code {
+                KeyCode::Esc => return Action::Close,
+                KeyCode::Right => {
+                    panel.sub = (panel.sub + 1) % subs.max(1);
+                    panel.selected = 0;
+                    panel.scroll = 0;
+                }
+                KeyCode::Left => {
+                    panel.sub = (panel.sub + subs.saturating_sub(1)) % subs.max(1);
+                    panel.selected = 0;
+                    panel.scroll = 0;
+                }
+                KeyCode::Up => panel.focus = panel.step_level(-1),
+                KeyCode::Down | KeyCode::Enter => step_down(panel),
+                KeyCode::PageUp => panel.scroll = panel.scroll.saturating_sub(10),
+                KeyCode::PageDown => panel.scroll += 10,
+                _ => {}
+            },
+            // The date range. The same keys, one row lower.
+            Focus::Dates => match key.code {
+                KeyCode::Esc => return Action::Close,
+                KeyCode::Right => panel.period = (panel.period + 1) % crate::stats::PERIODS.len(),
+                KeyCode::Left => panel.period = (panel.period + crate::stats::PERIODS.len() - 1) % crate::stats::PERIODS.len(),
+                KeyCode::Up => panel.focus = panel.step_level(-1),
+                KeyCode::Down | KeyCode::Enter => step_down(panel),
+                KeyCode::PageUp => panel.scroll = panel.scroll.saturating_sub(10),
+                KeyCode::PageDown => panel.scroll += 10,
+                _ => {}
+            },
+            // The tab bar. Left and right change page; down goes to the next control, if there is one.
+            Focus::Tabs => match key.code {
+                KeyCode::Esc => return Action::Close,
+                KeyCode::Right => go_to_tab(panel, panel.tab + 1),
+                KeyCode::Left => go_to_tab(panel, panel.tab + panel.tabs.len().saturating_sub(1)),
+                KeyCode::Down | KeyCode::Enter => step_down(panel),
+                KeyCode::Up => panel.scroll = panel.scroll.saturating_sub(1),
+                KeyCode::PageUp => panel.scroll = panel.scroll.saturating_sub(10),
+                KeyCode::PageDown => panel.scroll += 10,
+                _ => {}
+            },
+        }
+        Action::Stay
+    }
+
     pub fn key(&mut self, key: event::KeyEvent) -> Action {
         self.notice.clear();
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if self.panel.is_some() {
-            return match key.code {
-                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => Action::Close,
-                KeyCode::Char('c') if ctrl => Action::Close,
-                _ => Action::Stay,
-            };
+            return self.panel_key(key, ctrl);
         }
         if let Some((id, _)) = self.confirm_delete.take() {
             if ctrl && key.code == KeyCode::Char('d') {
@@ -587,6 +1513,288 @@ mod tests {
 
     fn ctrl(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    fn plain(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn demo_panel() -> Panel {
+        let setting = |key: &'static str, value: &str| {
+            Row::Set(Setting {
+                key,
+                label: key,
+                value: value.into(),
+                options: vec![("on".into(), serde_json::json!(true)), ("off".into(), serde_json::json!(false))],
+                help: String::new(),
+            })
+        };
+        Panel::tabbed("bla", vec![
+            Tab::new("Status", vec![("Session".into(), vec![Row::Pair("ID", "abc".into())])]),
+            Tab::new("Config", vec![("Conversation".into(), vec![setting("autoCompact", "on"), setting("other", "off")])]),
+            Tab {
+                name: "Stats".into(),
+                views: vec![
+                    View { name: "Overview".into(), periods: vec![
+                        vec![("All".into(), vec![Row::Pair("Requests", "9".into())])],
+                        vec![("Week".into(), vec![Row::Pair("Requests", "2".into())])],
+                        vec![("Month".into(), vec![Row::Pair("Requests", "5".into())])],
+                    ]},
+                    View::plain(vec![("Models".into(), vec![Row::Note("m".into())])]),
+                ],
+            },
+        ])
+    }
+
+    #[test]
+    fn a_command_opens_its_own_tab() {
+        assert_eq!(demo_panel().at("config").tab, 1);
+        assert_eq!(demo_panel().at("stats").tab, 2);
+        // An unknown name leaves the panel where it was rather than failing.
+        assert_eq!(demo_panel().at("nonsense").tab, 0);
+    }
+
+    #[test]
+    fn tab_and_the_arrows_move_between_pages_and_wrap() {
+        let mut d = Dialog::panel(demo_panel());
+        d.key(plain(KeyCode::Tab));
+        assert_eq!(d.panel.as_ref().unwrap().tab, 1);
+        d.key(plain(KeyCode::Tab));
+        d.key(plain(KeyCode::Tab));
+        assert_eq!(d.panel.as_ref().unwrap().tab, 0, "past the last tab comes the first");
+        d.key(plain(KeyCode::Left));
+        assert_eq!(d.panel.as_ref().unwrap().tab, 2, "and back again the other way");
+        d.key(plain(KeyCode::Char('1')));
+        assert_eq!(d.panel.as_ref().unwrap().tab, 0);
+    }
+
+    /// Down steps into the page, up at the top steps back out, right opens a row and left backs out of it:
+    /// the four arrows reach every level without ever meaning two things at once.
+    #[test]
+    fn the_arrows_walk_in_and_out_of_the_menu() {
+        let mut d = Dialog::panel(demo_panel().at("config"));
+        assert_eq!(d.panel.as_ref().unwrap().focus, Focus::Tabs);
+        d.key(plain(KeyCode::Down));
+        assert_eq!(d.panel.as_ref().unwrap().focus, Focus::Body);
+        d.key(plain(KeyCode::Down));
+        assert_eq!(d.panel.as_ref().unwrap().selected, 1);
+        d.key(plain(KeyCode::Up));
+        d.key(plain(KeyCode::Up));
+        assert_eq!(d.panel.as_ref().unwrap().focus, Focus::Tabs, "up past the first row leaves the page");
+        d.key(plain(KeyCode::Down));
+        d.key(plain(KeyCode::Right));
+        assert_eq!(d.panel.as_ref().unwrap().focus, Focus::Options);
+        d.key(plain(KeyCode::Esc));
+        assert_eq!(d.panel.as_ref().unwrap().focus, Focus::Body, "Esc backs out one level, not all the way");
+        d.key(plain(KeyCode::Left));
+        assert_eq!(d.panel.as_ref().unwrap().focus, Focus::Tabs);
+    }
+
+    /// The bug this replaced: left and right switched tabs while a value was being changed, so the panel
+    /// jumped away mid-edit and nothing could be set.
+    #[test]
+    fn adjusting_a_value_never_changes_tab() {
+        let mut d = Dialog::panel(demo_panel().at("config"));
+        d.key(plain(KeyCode::Down));
+        d.key(plain(KeyCode::Right));
+        for _ in 0..6 {
+            d.key(plain(KeyCode::Right));
+            d.key(plain(KeyCode::Left));
+        }
+        let panel = d.panel.as_ref().unwrap();
+        assert_eq!(panel.tab, 1, "still on Config");
+        assert_eq!(panel.focus, Focus::Options);
+    }
+
+    /// The bug: on a page whose only controls were the sub-tab and date rows, Down did nothing visible,
+    /// because those rows were not part of the menu at all — only the letter keys reached them.
+    #[test]
+    fn down_walks_through_the_sub_tab_and_date_rows() {
+        let mut d = Dialog::panel(demo_panel().at("stats"));
+        assert_eq!(d.panel.as_ref().unwrap().focus, Focus::Tabs);
+        d.key(plain(KeyCode::Down));
+        assert_eq!(d.panel.as_ref().unwrap().focus, Focus::Views, "Overview/Models is a level of its own");
+        d.key(plain(KeyCode::Down));
+        assert_eq!(d.panel.as_ref().unwrap().focus, Focus::Dates, "and so is the date range");
+        d.key(plain(KeyCode::Right));
+        assert_eq!(d.panel.as_ref().unwrap().period, 1, "right picks the next period");
+        assert!(d.panel.as_ref().unwrap().text().contains("Week"));
+        // Stats has no settings, so there is nothing below the dates to focus: the page scrolls instead.
+        d.key(plain(KeyCode::Down));
+        assert_eq!(d.panel.as_ref().unwrap().focus, Focus::Dates);
+        assert_eq!(d.panel.as_ref().unwrap().scroll, 1);
+        d.key(plain(KeyCode::Up));
+        assert_eq!(d.panel.as_ref().unwrap().focus, Focus::Views, "and up retraces the same steps");
+    }
+
+    /// Focus belongs on things that can be operated. A page of readings has only its tab bar, so Down
+    /// scrolls rather than lighting up a line of text that does nothing when pressed.
+    #[test]
+    fn focus_never_rests_on_a_row_that_is_not_a_control() {
+        let mut d = Dialog::panel(demo_panel());
+        assert!(!d.panel.as_ref().unwrap().has_controls_below_tabs());
+        d.key(plain(KeyCode::Down));
+        let panel = d.panel.as_ref().unwrap();
+        assert_eq!(panel.focus, Focus::Tabs, "still on the only control the page has");
+        assert_eq!(panel.scroll, 1, "and the page moved instead");
+    }
+
+    #[test]
+    fn a_page_of_settings_does_put_focus_on_them() {
+        let mut d = Dialog::panel(demo_panel().at("config"));
+        assert!(d.panel.as_ref().unwrap().has_controls_below_tabs());
+        d.key(plain(KeyCode::Down));
+        assert_eq!(d.panel.as_ref().unwrap().focus, Focus::Body);
+        // Past the last setting it scrolls rather than wrapping or sticking.
+        d.key(plain(KeyCode::Down));
+        d.key(plain(KeyCode::Down));
+        let panel = d.panel.as_ref().unwrap();
+        assert_eq!(panel.selected, 1, "two settings, so it stops at the second");
+        assert_eq!(panel.scroll, 1);
+    }
+
+    #[test]
+    fn autocompact_style_shortcuts_open_a_setting_directly() {
+        let panel = demo_panel().editing("autoCompact");
+        assert_eq!(panel.tab, 1);
+        assert_eq!(panel.selected, 0);
+        assert_eq!(panel.focus, Focus::Options, "the scale is already showing");
+        assert_eq!(panel.choosing, Some(0), "and opens on what is set now");
+        // A key that is nowhere leaves the panel as it was rather than guessing.
+        assert_eq!(demo_panel().editing("nothingLikeThis").focus, Focus::Tabs);
+    }
+
+    #[test]
+    fn the_date_range_only_cycles_where_there_is_more_than_one() {
+        let mut d = Dialog::panel(demo_panel().at("stats"));
+        assert!(d.panel.as_ref().unwrap().periodic());
+        d.key(plain(KeyCode::Char('r')));
+        assert_eq!(d.panel.as_ref().unwrap().period, 1);
+        assert!(d.panel.as_ref().unwrap().text().contains("Week"));
+        // The second view has one period, so r must not pretend to do anything.
+        d.key(plain(KeyCode::Char(']')));
+        assert!(!d.panel.as_ref().unwrap().periodic());
+        d.key(plain(KeyCode::Char('r')));
+        assert!(d.panel.as_ref().unwrap().text().contains("Models"));
+    }
+
+    #[test]
+    fn a_setting_needs_enter_twice_so_arrowing_past_it_changes_nothing() {
+        let home = crate::util::test_home();
+        std::fs::create_dir_all(&home).unwrap();
+        let mut d = Dialog::panel(demo_panel().at("config"));
+        d.key(plain(KeyCode::Down));
+        d.key(plain(KeyCode::Down));
+        assert_eq!(d.panel.as_ref().unwrap().selected, 1, "moving the highlight writes nothing");
+        assert!(d.panel.as_ref().unwrap().choosing.is_none());
+        d.key(plain(KeyCode::Up));
+        d.key(plain(KeyCode::Enter));
+        // Opens on what is already set, so stepping in and out again is a no-op rather than a surprise.
+        assert_eq!(d.panel.as_ref().unwrap().choosing, Some(0));
+        d.key(plain(KeyCode::Esc));
+        assert!(d.panel.as_ref().unwrap().choosing.is_none(), "Esc backs out of the list, not the panel");
+    }
+
+    #[test]
+    fn choosing_an_option_writes_it_and_shows_it() {
+        let home = crate::util::test_home();
+        std::fs::create_dir_all(&home).unwrap();
+        let mut d = Dialog::panel(demo_panel().at("config"));
+        d.key(plain(KeyCode::Down));
+        d.key(plain(KeyCode::Right));
+        d.key(plain(KeyCode::Right));
+        d.key(plain(KeyCode::Enter));
+        let panel = d.panel.as_ref().unwrap();
+        assert_eq!(panel.settings()[0].value, "off", "the row shows the new value at once");
+        assert!(panel.notice.contains("Saved"), "and says where it went: {}", panel.notice);
+        let written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(crate::config::user_settings_path()).unwrap()).unwrap();
+        assert_eq!(written["autoCompact"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn esc_closes_a_panel_that_is_not_choosing_anything() {
+        let mut d = Dialog::panel(demo_panel());
+        assert!(matches!(d.key(plain(KeyCode::Esc)), Action::Close));
+    }
+
+    /// Draws every page at sizes from a cramped terminal to a wide one. The point is that nothing panics
+    /// on a slice or a subtraction: a page of numbers must never be the thing that takes the session down.
+    #[test]
+    fn every_page_draws_at_any_size() {
+        for (w, h) in [(20u16, 6u16), (40, 10), (80, 24), (200, 60)] {
+            for tab in 0..3 {
+                let mut panel = demo_panel();
+                panel.tab = tab;
+                // A chart, a meter and a long value, which are the rows that do arithmetic on the width.
+                panel.tabs[0].views[0].periods[0].push((
+                    "Drawn".into(),
+                    vec![
+                        Row::Heatmap((0..90).map(|i| (20_000 + i, (i as u64 * 37) % 500)).collect()),
+                        Row::Series { title: "Tokens a day".into(), series: vec![("m".into(), (0..90).map(|i| (i * 11 % 400) as u64).collect())], ends: vec!["Jan 1".into(), "Mar 31".into()] },
+                        Row::Note("x".repeat(400)),
+                        Row::Pair("Long", "y".repeat(400)),
+                    ],
+                ));
+                let mut d = Dialog::panel(panel);
+                d.key(plain(KeyCode::Enter));
+                let backend = ratatui::backend::TestBackend::new(w, h);
+                let mut terminal = ratatui::Terminal::new(backend).unwrap();
+                terminal.draw(|frame| d.draw(frame)).unwrap();
+            }
+        }
+    }
+
+    fn text_of(lines: &[ratatui::text::Line<'static>]) -> String {
+        lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect::<Vec<_>>().join("\n")
+    }
+
+    /// The scale, the axis and the key are what make a chart readable rather than a row of blocks.
+    #[test]
+    fn the_model_chart_has_a_scale_an_axis_and_a_key() {
+        let series = vec![("alias-fast".to_string(), vec![0, 50, 100]), ("alias-huge".to_string(), vec![100, 0, 0])];
+        let ends = vec!["Jul 20".to_string(), "Dec 14".to_string()];
+        let drawn = text_of(&series_lines("Tokens a day", &series, &ends, 100));
+        assert!(drawn.contains("Tokens a day"));
+        assert!(drawn.contains("100"), "the peak is labelled: {drawn}");
+        assert!(drawn.contains('┤') && drawn.contains('└'), "axis is drawn: {drawn}");
+        assert!(drawn.contains("Jul 20") && drawn.contains("Dec 14"), "both ends are dated: {drawn}");
+        assert!(drawn.contains("● alias-fast") && drawn.contains("● alias-huge"), "key names each model: {drawn}");
+    }
+
+    #[test]
+    fn a_short_period_still_fills_the_chart() {
+        // Three days across a wide terminal must stretch, not huddle in the left corner.
+        let series = vec![("m".to_string(), vec![1, 9, 4])];
+        let drawn = text_of(&series_lines("t", &series, &[], 100));
+        let widest = drawn.lines().map(|l| l.chars().count()).max().unwrap_or(0);
+        assert!(widest > 80, "the chart should reach across the page, got {widest}");
+    }
+
+    #[test]
+    fn the_calendar_names_every_weekday_row_it_labels() {
+        // A week reads top to bottom Monday to Sunday; Sunday was missing its label.
+        let day = 20_000i64;
+        let per_day: std::collections::BTreeMap<i64, u64> = (0..40).map(|i| (day + i, (i as u64 % 5) * 10)).collect();
+        let drawn = text_of(&heatmap_lines(&per_day, 100));
+        for name in ["Mon", "Wed", "Fri", "Sun"] {
+            assert!(drawn.contains(name), "{name} is missing: {drawn}");
+        }
+        assert!(drawn.contains("Less") && drawn.contains("More"), "the density key is there: {drawn}");
+    }
+
+    #[test]
+    fn an_empty_calendar_and_chart_say_so_rather_than_panicking() {
+        assert!(text_of(&heatmap_lines(&Default::default(), 80)).contains("Nothing recorded"));
+        assert!(text_of(&series_lines("t", &[("m".into(), vec![0, 0])], &[], 80)).contains("Nothing recorded"));
+    }
+
+    #[test]
+    fn an_empty_chart_says_so_instead_of_dividing_by_zero() {
+        let mut panel = demo_panel();
+        panel.tabs[0].views[0].periods[0] = vec![("Quiet".into(), vec![Row::Heatmap([(20_000i64, 0u64)].into_iter().collect())])];
+        let mut d = Dialog::panel(panel);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| d.draw(frame)).unwrap();
     }
 
     #[test]

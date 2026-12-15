@@ -127,7 +127,7 @@ pub fn load(o: Options) -> (Vec<Arc<dyn Plugin>>, Vec<String>) {
         plugins.push(Arc::new(checkpoints::Checkpoints::default()));
     }
     if on("compaction") {
-        plugins.push(Arc::new(compaction::Compaction::new(s.compact_at)));
+        plugins.push(Arc::new(compaction::Compaction::new(s.clone())));
     }
     // External plugins: from settings, ~/.bla/plugins, and the project's .bla/plugins when trusted.
     let mut external: Vec<(String, String, Vec<String>, std::path::PathBuf)> =

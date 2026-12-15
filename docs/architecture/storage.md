@@ -78,6 +78,13 @@ the id. `bla -r` lists the current project first, using [project_root](../../cli
 `~/.bla` does not make the home folder one project. `--all` or Ctrl+A shows every project and Mac chats, and an
 exact name resumes without opening the picker.
 
+Two files in `BLA_HOME` sit beside the sessions rather than inside them. [stats.jsonl](../../cli/src/stats.rs)
+is an append-only line per request and per rate limit, which `/stats` and `/usage` read: it is separate so a
+deleted session keeps its totals and so compaction, which rewrites a session, never rewrites these.
+[tokens.json](../../cli/src/tokens.rs) holds the bytes-per-token ratio measured for each model from the
+endpoint's own `prompt_tokens`, because bla ships no tokeniser and a fixed ratio is wrong for any language
+but English. Neither leaves the machine, and deleting either only loses history, never a conversation.
+
 ## Memory and search
 
 The [CLI memory plugin](../../cli/src/plugins/memory.rs) first looks for the native app on Mac. When found, it

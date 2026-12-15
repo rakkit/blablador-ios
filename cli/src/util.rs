@@ -165,7 +165,11 @@ pub fn random_hex(len: usize) -> String {
 
 /// (year, month, day, hour, minute, second) in UTC.
 pub fn utc_now() -> (i64, u32, u32, u32, u32, u32) {
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    civil(SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0))
+}
+
+/// The same, for any moment: seconds since the epoch to a calendar date in UTC.
+pub fn civil(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     // Howard Hinnant's civil-from-days.
@@ -179,6 +183,33 @@ pub fn utc_now() -> (i64, u32, u32, u32, u32, u32) {
     let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     let year = yoe + era * 400 + i64::from(month <= 2);
     (year, month, day, (rem / 3600) as u32, (rem % 3600 / 60) as u32, (rem % 60) as u32)
+}
+
+/// 42358 -> "42,358".
+pub fn group(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// 19_800_000 -> "19.8m", 100_000 -> "100k": for a figure where the exact digits are noise. A round
+/// number keeps no decimal point, because "100.0k" reads as a measurement rather than a choice.
+pub fn short(n: u64) -> String {
+    let scaled = |value: f64, suffix: &str| {
+        if (value - value.round()).abs() < 0.05 { format!("{}{suffix}", value.round()) } else { format!("{value:.1}{suffix}") }
+    };
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=999_999 => scaled(n as f64 / 1_000.0, "k"),
+        1_000_000..=999_999_999 => scaled(n as f64 / 1_000_000.0, "m"),
+        _ => scaled(n as f64 / 1_000_000_000.0, "b"),
+    }
 }
 
 pub fn today() -> String {

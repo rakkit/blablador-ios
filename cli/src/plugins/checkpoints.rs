@@ -114,7 +114,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("bla-cp-{}", util::random_hex(8)));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.txt"), "old").unwrap();
-        let session = Session { id: "s", cwd: &dir, interactive: false };
+        let session = Session { id: "s", cwd: &dir, interactive: false, measured: None, measured_at: 0 };
         let cp = Checkpoints::default();
         let tools = CoreTools::new().tools();
         let write = tools.iter().find(|t| t.name() == "write").unwrap();

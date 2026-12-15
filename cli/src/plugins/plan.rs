@@ -192,7 +192,7 @@ mod tests {
         let ctx = ToolCtx { cwd: std::path::Path::new("."), cancel: &cancel };
         let out = tools[0].run(&json!({"plan": [{"step": "read", "status": "done"}, {"step": "fix", "status": "in_progress"}]}), &ctx);
         assert_eq!(out.content, "☑ read\n◐ fix");
-        let session = Session { id: "s", cwd: std::path::Path::new("."), interactive: true };
+        let session = Session { id: "s", cwd: std::path::Path::new("."), interactive: true, measured: None, measured_at: 0 };
         assert!(plugin.turn_end(&session, &[]).is_none());
         plugin.state.lock().unwrap().goal = Some("tests pass".into());
         assert!(plugin.turn_end(&session, &[]).unwrap().contains("tests pass"));

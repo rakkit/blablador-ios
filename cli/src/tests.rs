@@ -682,3 +682,22 @@ fn resume_flags_keep_the_question_separate() {
     assert_eq!(parse(&["-r"]).unwrap().resume.as_deref(), Some(""));
     assert!(parse(&["--all"]).is_err());
 }
+
+/// Blablador's own model names contain spaces ("01 - GPT-OSS-120b - an open model …"), so the trailing
+/// word of `/model ID [EFFORT]` is only an effort when it really is one. Reading it positionally meant
+/// picking such a model complained "Effort is one of …" and then saved "01" as the whole id.
+#[test]
+fn a_model_name_with_spaces_is_not_mistaken_for_an_effort() {
+    use super::model_and_effort;
+    let long = "01 - GPT-OSS-120b - an open model released by OpenAI in August 2025";
+    assert_eq!(model_and_effort(long), (long, None));
+    assert_eq!(model_and_effort("alias-fast"), ("alias-fast", None));
+    // A real effort after a name, long or short, is still picked up.
+    assert_eq!(model_and_effort("alias-fast high"), ("alias-fast", Some("high")));
+    assert_eq!(model_and_effort("01 - GPT-OSS-120b low"), ("01 - GPT-OSS-120b", Some("low")));
+    // A word that merely looks like one belongs to the name.
+    assert_eq!(model_and_effort("alias-fast higher"), ("alias-fast higher", None));
+    // An effort on its own is a model called that, not an effort with no model.
+    assert_eq!(model_and_effort("high"), ("high", None));
+    assert_eq!(model_and_effort("  alias-fast  max  "), ("alias-fast", Some("max")));
+}

@@ -47,8 +47,23 @@ pub struct Settings {
     /// Model requests for one message that works on a goal (`/goal`). A goal is meant to be worked through
     /// without coming back to the user, so the limit is high: the model settles it with goal_status.
     pub goal_max_steps: usize,
-    /// Compact the conversation when it grows past this many characters.
-    pub compact_at: usize,
+    /// Summarise the conversation before it outgrows the window. Off means it is never done for you.
+    pub auto_compact: bool,
+    /// The budget the conversation is allowed to fill, in **tokens**. `null` or `"auto"` follows whatever
+    /// model is in use, which is the only thing that works when a Blablador alias moves to a model with a
+    /// different window halfway through a session.
+    pub auto_compact_window: Value,
+    /// What `auto` means: this share of the model's own context window. The rest is headroom for the system
+    /// prompt, the tool schemas and the reply.
+    pub auto_compact_ratio: f64,
+    /// What to do when a model switch leaves the conversation too big for the new model's window:
+    /// `trunc` drops the oldest messages, `compact` summarises them into one. Both say what they did. A Blablador alias can
+    /// move to a model with a much smaller window, so this can happen without switching models at all.
+    pub on_model_switch: String,
+    /// Superseded by `autoCompactWindow`. It counted **bytes**, not tokens, and took no notice of the model,
+    /// so the same number meant "never compact" on a small model and "compact constantly" on a large one.
+    /// Still read, and converted, so an existing settings.json keeps working.
+    pub compact_at: Option<usize>,
     pub permissions: Permissions,
     /// Claude Code-style hooks: {"PreToolUse": [{"matcher": "bash", "hooks": [{"type": "command", "command": "…"}]}]}.
     pub hooks: Value,
@@ -70,7 +85,11 @@ impl Default for Settings {
             effort: None,
             max_steps: 600,
             goal_max_steps: 1000,
-            compact_at: 240_000,
+            auto_compact: true,
+            auto_compact_window: Value::Null,
+            auto_compact_ratio: 0.85,
+            on_model_switch: "trunc".into(),
+            compact_at: None,
             permissions: Permissions::default(),
             hooks: Value::Null,
             plugins: Plugins::default(),
@@ -147,6 +166,26 @@ fn untrusted_subset(project: &Value) -> Value {
 }
 
 impl Settings {
+    /// The conversation's token budget, as the settings ask for it: `None` means follow the model.
+    ///
+    /// A legacy `compactAt` is converted on the way through. It counted bytes, so it is divided by the
+    /// default bytes-per-token ratio rather than taken at face value — 240,000 bytes was never 240,000
+    /// tokens, and reading it as tokens would quietly quadruple everyone's budget.
+    pub fn compact_window(&self) -> Option<u64> {
+        match &self.auto_compact_window {
+            Value::Number(n) => n.as_u64().filter(|n| *n > 0),
+            Value::String(s) if s.trim().eq_ignore_ascii_case("auto") => None,
+            _ => self.compact_at.map(|bytes| (bytes as f64 / crate::tokens::DEFAULT_RATIO) as u64),
+        }
+    }
+
+    /// The budget actually applied: never more than this share of what the model itself can hold, so a
+    /// window set on a large model cannot survive a switch to a small one.
+    pub fn compact_limit(&self, model_window: u64) -> u64 {
+        let ceiling = (model_window as f64 * self.auto_compact_ratio.clamp(0.1, 0.99)) as u64;
+        self.compact_window().map_or(ceiling, |asked| asked.min(ceiling))
+    }
+
     pub fn load(cwd: &Path) -> Result<Settings, String> {
         let mut value = read_json(&user_settings_path())?;
         let user: Settings = serde_json::from_value(value.clone()).map_err(|e| format!("settings.json: {e}"))?;
@@ -176,14 +215,29 @@ impl Settings {
         Ok(settings)
     }
 
-    /// Changes one key in `~/.bla/settings.json`, keeping everything else as written.
+    /// Changes one key in `~/.bla/settings.json`, keeping everything else as written. A dotted key
+    /// (`permissions.mode`) reaches into the object it names, creating it if it is not there yet.
     pub fn save_user(key: &str, value: Value) -> Result<(), String> {
         let path = user_settings_path();
         let mut json = read_json(&path)?;
         if !json.is_object() {
             json = Value::Object(Map::new());
         }
-        json.as_object_mut().unwrap().insert(key.into(), value);
+        let mut at = &mut json;
+        let mut parts = key.split('.').peekable();
+        while let Some(part) = parts.next() {
+            if parts.peek().is_none() {
+                at.as_object_mut().ok_or("settings.json: not an object")?.insert(part.into(), value);
+                break;
+            }
+            let object = at.as_object_mut().ok_or("settings.json: not an object")?;
+            // A value of the wrong shape in the way would otherwise lose the setting silently.
+            let next = object.entry(part.to_string()).or_insert_with(|| Value::Object(Map::new()));
+            if !next.is_object() {
+                *next = Value::Object(Map::new());
+            }
+            at = next;
+        }
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
@@ -221,6 +275,79 @@ mod tests {
             "plugins": {"external": [{"name": "x", "command": ["sh"]}]}
         });
         assert_eq!(untrusted_subset(&project), json!({"model": "m", "permissions": {"deny": ["write"]}}));
+    }
+
+    #[test]
+    fn a_dotted_key_reaches_into_the_object_it_names() {
+        let mut json = json!({"model": "m", "permissions": {"deny": ["read(.env)"]}});
+        // The nested write must leave its neighbours alone, not replace the object it lands in.
+        let put = |json: &mut Value, key: &str, value: Value| {
+            let mut at = &mut *json;
+            let mut parts = key.split('.').peekable();
+            while let Some(part) = parts.next() {
+                if parts.peek().is_none() {
+                    at.as_object_mut().unwrap().insert(part.into(), value);
+                    break;
+                }
+                let next = at.as_object_mut().unwrap().entry(part.to_string()).or_insert_with(|| json!({}));
+                if !next.is_object() {
+                    *next = json!({});
+                }
+                at = next;
+            }
+        };
+        put(&mut json, "permissions.mode", json!("careful"));
+        assert_eq!(json, json!({"model": "m", "permissions": {"deny": ["read(.env)"], "mode": "careful"}}));
+        // A value of the wrong shape in the way is replaced rather than losing the setting.
+        let mut wrong = json!({"permissions": "yolo"});
+        put(&mut wrong, "permissions.mode", json!("plan"));
+        assert_eq!(wrong, json!({"permissions": {"mode": "plan"}}));
+    }
+
+    #[test]
+    fn auto_follows_the_model_so_a_switch_cannot_strand_the_conversation() {
+        let s = Settings::default();
+        assert_eq!(s.compact_window(), None, "nothing set means follow the model");
+        // 85% of whatever the model holds, so the same settings work on a 32K model and a 1M one.
+        assert_eq!(s.compact_limit(1_000_000), 850_000);
+        assert_eq!(s.compact_limit(32_000), 27_200);
+    }
+
+    #[test]
+    fn a_window_chosen_on_a_big_model_is_clamped_on_a_small_one() {
+        // The whole point of the clamp: 500K was fine on the model it was picked on, and would mean
+        // "never compact" after switching to one that holds 128K.
+        let s: Settings = serde_json::from_value(json!({"autoCompactWindow": 500_000})).unwrap();
+        assert_eq!(s.compact_window(), Some(500_000));
+        assert_eq!(s.compact_limit(1_000_000), 500_000, "under the ceiling, so it is used as asked");
+        assert_eq!(s.compact_limit(128_000), 108_800, "over the ceiling, so the model wins");
+    }
+
+    #[test]
+    fn auto_spelled_out_means_the_same_as_leaving_it_unset() {
+        let s: Settings = serde_json::from_value(json!({"autoCompactWindow": "auto"})).unwrap();
+        assert_eq!(s.compact_window(), None);
+        assert!(s.auto_compact, "on unless it is turned off");
+        let off: Settings = serde_json::from_value(json!({"autoCompact": false})).unwrap();
+        assert!(!off.auto_compact);
+    }
+
+    #[test]
+    fn a_legacy_compact_at_is_read_as_the_bytes_it_was() {
+        // compactAt counted bytes. Taking 240,000 of them for 240,000 tokens would quadruple the budget.
+        let s: Settings = serde_json::from_value(json!({"compactAt": 240_000})).unwrap();
+        assert_eq!(s.compact_window(), Some(60_000));
+        // A new setting wins over the old one.
+        let both: Settings = serde_json::from_value(json!({"compactAt": 240_000, "autoCompactWindow": 300_000})).unwrap();
+        assert_eq!(both.compact_window(), Some(300_000));
+    }
+
+    #[test]
+    fn a_silly_ratio_cannot_switch_compaction_off_or_overflow_the_window() {
+        let greedy: Settings = serde_json::from_value(json!({"autoCompactRatio": 5.0})).unwrap();
+        assert_eq!(greedy.compact_limit(100_000), 99_000, "never past what the model holds");
+        let tiny: Settings = serde_json::from_value(json!({"autoCompactRatio": 0.0})).unwrap();
+        assert_eq!(tiny.compact_limit(100_000), 10_000, "still leaves a usable budget");
     }
 
     #[test]

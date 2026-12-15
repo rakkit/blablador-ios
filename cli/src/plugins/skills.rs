@@ -39,7 +39,10 @@ pub fn front_matter(text: &str) -> (Option<String>, Option<String>, &str) {
 }
 
 /// Skills every app starts with: `shared/skills/<name>/SKILL.md`, the files Android packs and the Swift app copies.
-pub const BUILT_IN: &[(&str, &str)] = &[("arxiv", include_str!("../../../shared/skills/arxiv/SKILL.md"))];
+pub const BUILT_IN: &[(&str, &str)] = &[
+    ("arxiv", include_str!("../../../shared/skills/arxiv/SKILL.md")),
+    ("blablador-limits", include_str!("../../../shared/skills/blablador-limits/SKILL.md")),
+];
 
 /// Writes each built-in skill into `own` once (`.seeded` lists them): one the user deleted or changed stays that way.
 fn seed_built_ins(own: &Path) {
@@ -285,7 +288,7 @@ mod tests {
         std::fs::write(other.join("deploy/notes.md"), "extra").unwrap();
         let skills = Skills::new(home.join("own"), vec![other]);
         let cwd = std::env::temp_dir();
-        skills.session_start(&Session { id: "s", cwd: &cwd, interactive: false });
+        skills.session_start(&Session { id: "s", cwd: &cwd, interactive: false, measured: None, measured_at: 0 });
         let tool = &skills.tools()[0];
         let cancel = AtomicBool::new(false);
         let ctx = ToolCtx { cwd: &cwd, cancel: &cancel };

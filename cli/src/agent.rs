@@ -108,7 +108,7 @@ impl Agent {
     /// Starts plugins and builds the system prompt once, so it stays the same (and cacheable) all session.
     pub fn start(&mut self) {
         self.load_always();
-        let ps = PluginSession { id: &self.session.id, cwd: &self.session.cwd, interactive: self.interactive };
+        let ps = self.plugin_session();
         self.host.session_start(&ps);
         self.build_system();
     }
@@ -116,7 +116,7 @@ impl Agent {
     /// Makes the system prompt again after something it mentions changed, without starting the
     /// session over: turning voice mode on and off is the only thing that does this mid-session.
     pub fn build_system(&mut self) {
-        let ps = PluginSession { id: &self.session.id, cwd: &self.session.cwd, interactive: self.interactive };
+        let ps = self.plugin_session();
         let mut base = base_prompt(&self.session.cwd);
         if let Some(extra) = &self.instructions {
             base.push_str("\n\n");
@@ -142,13 +142,13 @@ impl Agent {
     }
 
     pub fn finish(&mut self) {
-        let ps = PluginSession { id: &self.session.id, cwd: &self.session.cwd, interactive: self.interactive };
+        let ps = self.plugin_session();
         self.host.session_end(&ps);
     }
 
     /// Runs a slash command a plugin owns. None when no plugin has it.
     pub fn command(&mut self, name: &str, args: &str) -> Option<Result<crate::plugin::CommandResult, String>> {
-        let ps = PluginSession { id: &self.session.id, cwd: &self.session.cwd, interactive: self.interactive };
+        let ps = self.plugin_session();
         let ctx = Ctx { session: &ps, provider: self.provider.as_ref(), model: &self.model, cancel: &self.cancel };
         let mut messages = self.session.messages.clone();
         let result = self.host.command(&ctx, name, args, &mut messages);
@@ -168,7 +168,7 @@ impl Agent {
         let turn = self.turn;
         let mut text = input.to_string();
         {
-            let ps = PluginSession { id: &self.session.id, cwd: &self.session.cwd, interactive: self.interactive };
+            let ps = self.plugin_session();
             self.host.user_prompt(&ps, &mut text)?;
             self.host.event(&ps, &Event::TurnStart { turn });
         }
@@ -177,7 +177,7 @@ impl Agent {
         // A goal is meant to be worked through without coming back to the user, so it gets its own step budget
         // and the nudges that keep it going aren't capped separately: the budget bounds them too. Read once, so a
         // goal that is settled halfway through still gets to write its answer.
-        let ps = PluginSession { id: &self.session.id, cwd: &self.session.cwd, interactive: self.interactive };
+        let ps = self.plugin_session();
         let on_a_goal = self.host.goal_open(&ps);
         let budget = if on_a_goal { self.goal_max_steps } else { self.max_steps }.max(1);
         let max_continuations = if on_a_goal { budget } else { MAX_CONTINUATIONS };
@@ -202,6 +202,7 @@ impl Agent {
             }
             steps += 1;
             self.compact_if_needed();
+            let prompt_bytes;
             let reply = {
                 let request = Request {
                     model: &self.model,
@@ -210,6 +211,7 @@ impl Agent {
                     tools: if last_step { &[] } else { &schemas },
                     effort: self.effort.as_deref(),
                 };
+                prompt_bytes = request.bytes();
                 let sent = std::time::Instant::now();
                 let mut first: Option<std::time::Instant> = None;
                 let mut chars = 0usize;
@@ -243,6 +245,10 @@ impl Agent {
             };
             if let Some(usage) = &reply.usage {
                 ui.usage(usage);
+                // The endpoint just told us what those bytes were worth in tokens: the one chance to learn
+                // this model's ratio, since bla carries no tokeniser of its own.
+                crate::tokens::record(&self.model, prompt_bytes, usage.input);
+                crate::stats::record_request(&self.session.id, &self.model, usage.input, usage.output);
                 self.session.record_usage(&self.model, usage.input);
             }
             let calls = reply.message.tool_calls.clone();
@@ -258,7 +264,7 @@ impl Agent {
             }
             if calls.is_empty() {
                 let next = {
-                    let ps = PluginSession { id: &self.session.id, cwd: &self.session.cwd, interactive: self.interactive };
+                    let ps = self.plugin_session();
                     self.host.turn_end(&ps, &self.session.messages)
                 };
                 match next {
@@ -285,7 +291,7 @@ impl Agent {
             let congestion = crate::speed::record(&self.model, speed.first_token);
             ui.speed(&speed, congestion);
         }
-        let ps = PluginSession { id: &self.session.id, cwd: &self.session.cwd, interactive: self.interactive };
+        let ps = self.plugin_session();
         self.host.event(&ps, &Event::TurnEnd { turn });
         result
     }
@@ -299,8 +305,42 @@ impl Agent {
         !steer.is_empty()
     }
 
+    /// What the plugins are told about the session: its identity, and the endpoint's own token count for
+    /// the part of it already measured, so a plugin can anchor a count instead of estimating all of it.
+    fn plugin_session(&self) -> PluginSession<'_> {
+        PluginSession {
+            id: &self.session.id,
+            cwd: &self.session.cwd,
+            interactive: self.interactive,
+            measured: self.session.anchor(&self.model).0,
+            measured_at: self.session.usage_at,
+        }
+    }
+
+    /// Drops the oldest messages until the conversation fits, and says how many went. The session log
+    /// keeps them: only the conversation sent to the model is shortened.
+    pub fn trim_now(&mut self, limit: u64) -> usize {
+        let mut messages = self.session.messages.clone();
+        let dropped = crate::plugins::compaction::trim_to(&mut messages, limit, crate::tokens::ratio(&self.model));
+        if dropped > 0 {
+            self.session.replace(messages);
+        }
+        dropped
+    }
+
+    /// Summarises the conversation now, as `/compact` does, and says how many messages went into the
+    /// summary. Used when a model switch leaves the history too big for the window it just moved to.
+    pub fn compact_now(&mut self) -> Result<usize, String> {
+        let ps = self.plugin_session();
+        let ctx = Ctx { session: &ps, provider: self.provider.as_ref(), model: &self.model, cancel: &self.cancel };
+        let mut messages = self.session.messages.clone();
+        let cut = crate::plugins::compaction::compact(&ctx, &mut messages, 0)?;
+        self.session.replace(messages);
+        Ok(cut)
+    }
+
     fn compact_if_needed(&mut self) {
-        let ps = PluginSession { id: &self.session.id, cwd: &self.session.cwd, interactive: self.interactive };
+        let ps = self.plugin_session();
         let ctx = Ctx { session: &ps, provider: self.provider.as_ref(), model: &self.model, cancel: &self.cancel };
         let mut messages = self.session.messages.clone();
         if self.host.before_request(&ctx, &mut messages) {
@@ -428,7 +468,7 @@ impl Agent {
                 }
             };
             let decision = {
-                let ps = PluginSession { id: &self.session.id, cwd: &self.session.cwd, interactive: self.interactive };
+                let ps = self.plugin_session();
                 self.host.pre_tool(&ps, tool.as_ref(), &mut args)
             };
             let allowed = match decision {
@@ -486,7 +526,7 @@ impl Agent {
             }
             let batch = &jobs[i..end];
             {
-                let ps = PluginSession { id: &self.session.id, cwd: &self.session.cwd, interactive: self.interactive };
+                let ps = self.plugin_session();
                 for job in batch {
                     ui.tool_start(job.tool.name(), &job.tool.summary(&job.args));
                     self.host.event(&ps, &Event::ToolStart { name: job.tool.name(), args: &job.args });
@@ -501,7 +541,7 @@ impl Agent {
                     handles.into_iter().map(|h| h.join().unwrap_or_else(|_| ToolOutput::err("The tool crashed."))).collect()
                 })
             };
-            let ps = PluginSession { id: &self.session.id, cwd: &self.session.cwd, interactive: self.interactive };
+            let ps = self.plugin_session();
             for (job, mut output) in batch.iter().zip(results) {
                 self.host.post_tool(&ps, job.tool.as_ref(), &job.args, &mut output);
                 self.host.event(&ps, &Event::ToolEnd { name: job.tool.name(), args: &job.args, output: &output });

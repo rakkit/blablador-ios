@@ -56,6 +56,16 @@ pub struct Request<'a> {
     pub effort: Option<&'a str>,
 }
 
+impl Request<'_> {
+    /// Everything this request carries, in bytes: what the endpoint is about to tokenise. Paired with the
+    /// `prompt_tokens` it reports back, this is what teaches [`crate::tokens`] the model's ratio.
+    pub fn bytes(&self) -> u64 {
+        self.system.len() as u64
+            + self.messages.iter().map(|m| m.size() as u64).sum::<u64>()
+            + self.tools.iter().map(|t| t.to_string().len() as u64).sum::<u64>()
+    }
+}
+
 pub enum Delta<'a> {
     Text(&'a str),
     Thinking(&'a str),
@@ -85,6 +95,12 @@ pub trait Provider: Send + Sync {
     /// What the provider's model list says about this model's window, if anything.
     fn context_length(&self, _model: &str) -> Option<u64> {
         None
+    }
+
+    /// Whether this model turned out not to take a thinking effort, as seen from a refused request.
+    /// Nothing is assumed in advance: the endpoint publishes no such capability.
+    fn ignores_effort(&self, _model: &str) -> bool {
+        false
     }
 
     /// The models with the window each one reports, from the same list: the sizes come for free.

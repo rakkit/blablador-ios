@@ -24,6 +24,9 @@ pub struct Session {
     pub app_title: Option<String>,
     /// The model and prompt size of the last request since the conversation was last rewritten (compaction).
     pub usage: Option<(String, u64)>,
+    /// How many messages that measurement covered, so only what came after it has to be estimated.
+    /// Derived on replay rather than stored, so logs written before this existed still line up.
+    pub usage_at: usize,
 }
 
 pub struct Summary {
@@ -117,7 +120,7 @@ impl Session {
     pub fn new(cwd: &Path, model: &str) -> Session {
         let (y, mo, d, h, mi, s) = util::utc_now();
         let id = format!("{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}-{}", util::random_hex(6));
-        Session { path: dir().join(format!("{id}.jsonl")), id, cwd: cwd.to_path_buf(), messages: Vec::new(), file: None, model: model.into(), app_chat: None, app_title: None, usage: None }
+        Session { path: dir().join(format!("{id}.jsonl")), id, cwd: cwd.to_path_buf(), messages: Vec::new(), file: None, model: model.into(), app_chat: None, app_title: None, usage: None, usage_at: 0 }
     }
 
     pub fn open(id: &str) -> Result<Session, String> {
@@ -126,7 +129,7 @@ impl Session {
         }
         let path = dir().join(format!("{id}.jsonl"));
         let file = File::open(&path).map_err(|_| format!("no session {id}"))?;
-        let mut session = Session { id: id.into(), cwd: PathBuf::from("."), messages: Vec::new(), path, file: None, model: String::new(), app_chat: None, app_title: None, usage: None };
+        let mut session = Session { id: id.into(), cwd: PathBuf::from("."), messages: Vec::new(), path, file: None, model: String::new(), app_chat: None, app_title: None, usage: None, usage_at: 0 };
         for line in BufReader::new(file).lines().map_while(Result::ok) {
             let Ok(entry) = serde_json::from_str::<Value>(&line) else { continue };
             match entry["type"].as_str() {
@@ -144,10 +147,13 @@ impl Session {
                     if let Ok(list) = serde_json::from_value(entry["messages"].clone()) {
                         session.messages = list;
                         session.usage = None;
+                        session.usage_at = 0;
                     }
                 }
                 Some("usage") => {
                     session.usage = entry["input"].as_u64().map(|n| (entry["model"].as_str().unwrap_or_default().into(), n));
+                    // The line sits after the messages that request carried, so the count here is that prompt's.
+                    session.usage_at = session.messages.len();
                 }
                 _ => {}
             }
@@ -226,19 +232,36 @@ impl Session {
         if input > 0 {
             self.append(json!({"type": "usage", "model": model, "input": input}));
             self.usage = Some((model.into(), input));
+            // Called before the reply is pushed, so these are exactly the messages that were measured.
+            self.usage_at = self.messages.len();
         }
     }
 
-    /// A rough size of the conversation (about four characters a token) for when nothing was measured.
-    pub fn estimated_tokens(&self) -> u64 {
-        let chars: usize = self.messages.iter().map(|m| m.content.chars().count() + m.tool_calls.iter().map(|c| c.arguments.chars().count()).sum::<usize>()).sum();
-        (chars / 4) as u64
+    /// Bytes of the whole conversation, and of only the messages added since the last measurement.
+    /// Bytes rather than characters because that is what the endpoint tokenises, and the two differ by
+    /// a factor of three or more once the text stops being English.
+    pub fn message_bytes(&self) -> (u64, u64) {
+        let size = |m: &Message| m.size() as u64;
+        let total = self.messages.iter().map(size).sum();
+        let new = self.messages.iter().skip(self.usage_at).map(size).sum();
+        (total, new)
+    }
+
+    /// The endpoint's own count for this conversation, when it was taken on `model`; otherwise the model it
+    /// was taken on, which makes the figure an estimate.
+    pub fn anchor(&self, model: &str) -> (Option<u64>, Option<String>) {
+        match &self.usage {
+            Some((measured_on, n)) if measured_on == model => (Some(*n), None),
+            Some((measured_on, _)) => (None, Some(measured_on.clone())),
+            None => (None, None),
+        }
     }
 
     pub fn replace(&mut self, messages: Vec<Message>) {
         self.append(json!({"type": "replace", "messages": messages}));
         self.messages = messages;
         self.usage = None;
+        self.usage_at = 0;
     }
 
     /// Whether there is a session with this id.
@@ -336,11 +359,20 @@ mod tests {
     fn the_last_prompt_size_survives_a_resume_and_ends_at_a_rewrite() {
         let mut s = Session::new(Path::new("/test"), "m");
         s.push(Message::user("x".repeat(400).as_str()));
-        assert_eq!(s.estimated_tokens(), 100);
+        assert_eq!(s.message_bytes(), (400, 400), "nothing measured yet, so every byte is new");
         s.record_usage("m", 0);
         assert!(s.usage.is_none());
         s.record_usage("m", 4321);
         assert_eq!(Session::open(&s.id).unwrap().usage, Some(("m".into(), 4321)));
+        // The measurement covered the message already there, so only what follows has to be estimated.
+        assert_eq!(s.message_bytes(), (400, 0));
+        s.push(Message::user("later"));
+        assert_eq!(s.message_bytes(), (405, 5));
+        assert_eq!(s.anchor("m"), (Some(4321), None));
+        assert_eq!(s.anchor("other"), (None, Some("m".into())), "a measurement on another model is not an anchor");
+        // The position survives a reload, so a resumed session does not re-estimate what was measured.
+        let reopened = Session::open(&s.id).unwrap();
+        assert_eq!(reopened.usage_at, 1);
         s.replace(vec![Message::user("summary")]);
         assert!(Session::open(&s.id).unwrap().usage.is_none());
     }
