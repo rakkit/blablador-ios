@@ -33,7 +33,8 @@ model support.
 
 ## Native Mac agent
 
-Selecting a folder sets `Conversation.workspace`. The Mac app builds its own context and executes its own tools.
+Selecting a folder — the **Agent mode** button in the toolbar, `/folder`, or **+ → More → Work in a folder** —
+sets `Conversation.workspace`. The Mac app builds its own context and executes its own tools.
 
 1. [ProjectOverview](../../Blablador/Blablador/AgentChanges.swift) gathers Git state, recent commits, a file
    tree, build hints and short extracts of instructions. It reads up to 3,000 characters per instruction file
@@ -49,7 +50,10 @@ Selecting a folder sets `Conversation.workspace`. The Mac app builds its own con
    where available.
 
 The Rust desktop can run commands in a chosen folder using its [own tool loop](../../desktop/src/chat.rs) and
-[shared shell classification](../../shared/src/shell.rs). It does not run the Swift file tools.
+[shared shell classification](../../shared/src/shell.rs). It does not run the Swift file tools. The two toolbar
+buttons are not equivalent: the desktop's sets `workspace` and `commands` together and clears both, since
+`chat.rs` requires both before it offers command tools, while the Mac's sets the folder alone and leaves every
+call to `ToolPermissions`.
 
 ## Which bla runs?
 
@@ -108,8 +112,10 @@ sequenceDiagram
 
 The Mac [TelegramSection](../../Blablador/Blablador/TelegramSetup.swift) and
 [desktop panel](../../desktop/src/telegram.rs) run `bla telegram` with `--json` and a subcommand
-(`detect`, `setup`, `off` or `give-back`). They supply the API key and endpoint in the environment. A new
-BotFather token goes in `BLA_TELEGRAM_NEW_TOKEN`, never on the command line. Render the `pair` event's
+(`detect`, `setup`, `off`/`uninstall` or `give-back`; `setup --from-hermes` takes over a Hermes bot). They
+supply the API key and endpoint in the environment. A new BotFather token goes in `BLA_TELEGRAM_NEW_TOKEN`,
+never on the command line, and `BLA_TELEGRAM_TOKEN` and `BLA_TELEGRAM_NEW_TOKEN` are both in `SECRET_ENV`, so
+neither reaches a shell command, hook or plugin the agent starts. Render the `pair` event's
 `t.me/<bot>?start=<code>` link as a QR code while the process waits for the owner to press Start.
 On iOS and [Android](../../android/app/src/main/java/de/fz_juelich/blablador/ui/TelegramScreen.kt),
 the app explains computer setup and opens the bot.
@@ -118,8 +124,9 @@ the app explains computer setup and opens the bot.
 It installs `bla serve --telegram` at login through launchd on Mac (`de.fz-juelich.blablador.telegram`),
 a systemd user unit on Linux (`bla-telegram`) or a Windows Startup script. Taking over a Hermes bot
 marks its Telegram settings in `~/.hermes/.env` and restarts the gateway so only one poller runs.
-`give-back` restores those settings. The [serving process](../../cli/src/telegram.rs) handles messages
-and approvals separately from the setup UI.
+`give-back` restores those settings from the `.env.before-bla` copy and deletes the copy once that succeeded.
+`telegram.json`, the service file and that copy are created `0600` through `secret::write_private`.
+The [serving process](../../cli/src/telegram.rs) handles messages and approvals separately from the setup UI.
 
 ### Mac storage commands
 
@@ -144,6 +151,11 @@ session resumption separately from audit resumption.
 ## Inside a terminal turn
 
 [Agent::turn](../../cli/src/agent.rs) calls the provider, processes tools and repeats within a step budget.
+Three behaviors there are easy to break and worth preserving: a used-up step budget makes **one last request
+with no tools**, so a turn ends with where things stand instead of mid-air; the same tool call with the same
+arguments a third time in one message comes back with a note instead of running again; and
+[compaction](../../cli/src/plugins/compaction.rs) keeps the user's limits and corrections and the still-open
+request word for word, and tells the next turn not to redo finished work.
 The [host](../../cli/src/plugin.rs) assembles prompts and tools, applies permission and hook decisions, and
 dispatches plugins. The CLI has its own [settings and project trust](../../cli/docs/configuration.md#settings-and-trust),
 [sessions](../../cli/src/session.rs) and [external plugin protocol](../../cli/PLUGINS.md).
@@ -153,5 +165,5 @@ dispatches plugins. The CLI has its own [settings and project trust](../../cli/d
 | [Context](../../cli/src/plugins/context.rs) and [skills](../../cli/src/plugins/skills.rs) | Instructions are loaded from root to working directory. `AGENTS.md` wins over `CLAUDE.md` per directory. Project skills require trust. Only the name and description enter the prompt until a skill is loaded. See [contributor skill discovery](../../CONTRIBUTING.md#working-with-agents). |
 | [Agents](../../cli/src/plugins/agents.rs) and [background jobs](../../cli/src/plugins/processes.rs) | A child `bla --json` has no interactive approver. Explore uses `careful` so it can issue read-only searches. General uses `accept-edits`. Background jobs expose output and cancellation through `/jobs`. |
 | [Swarm](../../cli/src/plugins/swarm.rs) | The coordinator and workers communicate through a board with mentions. Workers resume separate sessions. [swarm_view.rs](../../cli/src/swarm_view.rs) reads the live board, per-member logs and state. |
-| [MCP](../../cli/src/plugins/mcp.rs) | Stdio or Streamable HTTP from `~/.bla/mcp.json` and a trusted project's `.mcp.json`. Tools use `server__tool` names. External CLI plugins use a separate protocol. |
+| [MCP](../../cli/src/plugins/mcp.rs) | Stdio or Streamable HTTP from `~/.bla/mcp.json` and a trusted project's `.mcp.json`. Tools use `server__tool` names. A server's `readOnlyHint` is a suggestion, not a promise: `Tool::asks_first` makes each MCP tool ask until a rule or **Always** covers it, and plan mode refuses it. Plain http goes only to a host that parses out as exactly `localhost`, `127.0.0.1` or `::1`. External CLI plugins use a separate protocol. |
 | [Voice](../../cli/src/voice.rs) and [Telegram](../../cli/src/telegram.rs) | Voice enters the chat loop through the keyboard input channel. Telegram keeps a session per allowed chat and waits for approvals there. |

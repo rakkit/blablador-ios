@@ -67,7 +67,14 @@ The outer HTTP response does not always contain a finished chat message.
 ## Web, connected tools and system services
 
 - [WebSearch](../../Blablador/Blablador/WebSearch.swift) searches SearXNG, keeps HTTPS images with the reply
-  and reads public pages and PDFs. Recheck addresses after redirects.
+  and reads public pages and PDFs. Recheck addresses after redirects. Anything fetched from outside is read
+  **bounded**: the body is streamed and stopped at a byte limit rather than read whole into memory, and going
+  over it is a refusal with a message, not a truncated document. The limits belong to each client and differ —
+  a page is 10 MB on Apple (`WebPage.maxBytes`), in [bla](../../cli/src/plugins/web.rs) and on the
+  [desktop](../../desktop/src/tools.rs), 3 MB on Android (`WebPage.MAX_BYTES`), while an Android MCP answer is
+  8 MB and a Telegram or voice download 50 MB. Separately from that, only the first 24,000 characters of a
+  page reach the model in the Rust clients. `pdftotext` is stopped after 20 seconds and the desktop PDF
+  parser's panics are caught, so a crafted file cannot hang a turn.
   [GoogleDocs](../../Blablador/Blablador/GoogleDocs.swift) handles shared Docs, Sheets and Slides via export
   URLs. A sign-in page is not document content. The Mac Drive tools also use the locally mounted folder. Saves
   create new files.

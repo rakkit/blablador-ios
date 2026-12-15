@@ -40,6 +40,12 @@ project, its `.mcp.json`. Use stdio or Streamable HTTP. `/mcp add safari` regist
 `/usr/bin/safaridriver --mcp` on Mac. Check that the installed driver supports that flag and that
 Safari allows remote automation. Use `/mcp remove NAME` to remove a server. Restart bla after changes.
 
+A server describes its own tools, so what it says about them is taken as a hint and not as a promise: each
+MCP tool asks the first time it is called, even one marked read-only, until a rule or **Always** covers it,
+and plan mode refuses it outright. A server address over plain `http://` is accepted only when the host is
+exactly `localhost`, `127.0.0.1` or `[::1]` — a name that merely begins that way, such as
+`http://localhost.example.org`, is not on this machine and would send its headers in the clear.
+
 ## Subagents and swarms
 
 For an independent question, ask the agent to delegate with the `task` tool. Each child starts a fresh

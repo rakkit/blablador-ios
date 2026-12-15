@@ -33,6 +33,14 @@ The configured endpoint defaults to `https://api.blablador.fz-juelich.de/v1`. Xb
 The other clients let users select an endpoint. A compatible endpoint may only support a subset of the tools
 and specialized models. See [what leaves the device](storage.md#what-leaves-the-device).
 
+Plain `http` would put the API key on the wire in the clear, so it is accepted only for this computer: the
+host has to parse out as exactly `localhost`, `127.0.0.1` or `[::1]`, and anything that is neither `http` nor
+`https` is refused outright. The two Rust clients differ in what happens next. [bla](../../cli/src/plugins/openai.rs)
+fails the request and names the `allowInsecureHttp` setting that waives the check. The
+[desktop app](../../desktop/src/api.rs) has no such waiver: `Api::endpoint_error` is stored on the client so
+nothing is sent anywhere while it is set, and saving settings puts the endpoint back to Blablador with a
+notice saying why.
+
 ## Start with the process you ran
 
 | Process | Entry and state | Request and response |

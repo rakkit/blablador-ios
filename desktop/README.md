@@ -33,7 +33,7 @@ release title's tagline and a **Download** link.
   The answer appears above the composer. For a regular chat, it is saved separately with the original context.
 - **Pictures, sound and video.** `/image`, `/speech` and `/video` set a mode until `/text` or a chat change.
   Attach a picture to edit it or use it as the first frame of a video. Regenerate repeats the operation. Video
-  opens in the system player from a temporary decrypted copy.
+  opens in the system player from a plain copy in an owner-only folder, removed when the player closes.
 - **Voice.** Dictate transcribes with Whisper. Read aloud uses Drama 3. `/talk` listens for conversational
   turns and speaks the answer. Echo filtering helps distinguish interruptions from playback.
 - **Telegram.** Open **Settings → Telegram** or type `/telegram`. Choose a bot from BotFather or take over

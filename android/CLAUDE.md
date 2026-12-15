@@ -13,9 +13,12 @@ replies, approvals, settings and scheduled work. Paths below are relative to
 - Verify message edits, alternative versions, attachments and media regeneration against `ReanswerTest` and
   `VersionTest`. Preserve `newDisappearingChat` and `deleteEphemeral` exclusions during search, learning and
   persistence.
-- Keep encrypted data and decrypted cache files out of backups. Check `data/Storage.kt`, manifest permissions
-  and [data rules](../.claude/rules/data-integrity.md) together. Key handoff uses `Build.MODEL`. Incoming
-  `blablador://key` links must never be treated as chat prompts.
+- Keep encrypted data and decrypted cache files out of backups. The manifest sets `allowBackup="false"`
+  rather than listing exclusions, because a rule list misses each new file: do not reintroduce
+  `backup_rules.xml` or `data_extraction_rules.xml`. Plain copies go through `EncryptedStorage.writePrivate`
+  into owner-only folders and are swept at start and when the app leaves the screen. Check `data/Storage.kt`,
+  manifest permissions and [data rules](../.claude/rules/data-integrity.md) together. Key handoff uses
+  `Build.MODEL`. Incoming `blablador://key` links must never be treated as chat prompts.
 - For alarm delivery inspect `data/Tasks.kt` and `TaskAlarmReceiver`. For calendar writes inspect
   `data/Calendars.kt`, including an exception for a single occurrence and `UNTIL` for changes to this and
   future occurrences. Check `CalendarsTest` and `ClockTest`.

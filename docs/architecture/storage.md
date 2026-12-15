@@ -6,16 +6,27 @@
 
 | Client | Credentials and files |
 | --- | --- |
-| [Apple](../../Blablador/Blablador/KeychainHelper.swift) | Keychain entries for the API key and AES-GCM storage key. `AppFolder.url` uses Application Support on iOS and a bundle-specific subdirectory on Mac. Ordinary preferences such as model choice live in UserDefaults. |
-| [Android](../../android/app/src/main/java/de/fz_juelich/blablador/data/Storage.kt) | Keystore-backed encrypted preferences hold secrets. If unavailable, the API key stays in memory. `EncryptedStorage` uses encrypted files. Ordinary settings have separate preferences. See [backup and permissions configuration](../../android/app/src/main/AndroidManifest.xml). |
-| [Rust desktop](../../desktop/src/storage.rs) | Platform data directory or `BLABLADOR_DATA_DIR`. AES-GCM protects stored data. The system keyring or private fallback files hold secrets. `BLABLADOR_NO_KEYRING=1` selects files. |
+| [Apple](../../Blablador/Blablador/KeychainHelper.swift) | Keychain entries for the API key and AES-GCM storage key. `AppFolder.url` uses Application Support on iOS and a bundle-specific subdirectory on Mac, and is marked `isExcludedFromBackup`. The storage key is saved `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, so neither it nor the files it opens are part of a device or iCloud backup. Ordinary preferences such as model choice live in UserDefaults. |
+| [Android](../../android/app/src/main/java/de/fz_juelich/blablador/data/Storage.kt) | Keystore-backed encrypted preferences hold secrets. If unavailable, the API key stays in memory. `EncryptedStorage` uses encrypted files. Ordinary settings have separate preferences. The [manifest](../../android/app/src/main/AndroidManifest.xml) sets `allowBackup="false"`: the app takes no backups at all, which replaced per-file exclusion rules that could not cover every new file. |
+| [Rust desktop](../../desktop/src/storage.rs) | Platform data directory or `BLABLADOR_DATA_DIR`. AES-GCM protects stored data. The system keyring or private fallback files hold secrets, created owner-only. `BLABLADOR_NO_KEYRING=1` selects files. A keyring that cannot be read is an error, not a missing key, and a new storage key is made only when nothing in the data folder carries the `BLA1` marker. Writes without a usable key are skipped rather than saved empty. |
 | [CLI](../../cli/src/secret.rs) | `BLABLADOR_API_KEY`, then the desktop keyring entry, then `~/.bla/.apikey`. `BLA_HOME` relocates CLI files such as settings and sessions. [Session files](../../cli/src/session.rs) and the shared memory store have different protection and locations. |
 | [Xbox](../../xbox/src/chat.rs) | UWP `LocalFolder/apikey` stores the key as text in app-local storage. Conversation state lives in memory. |
 
 On Apple, `EncryptedStorage` handles chat files, memories, attachments, knowledge bases, skills, tasks,
-connected tool settings and custom instructions. Launch migrates recognized legacy files. The Mac must leave
-the system's own `Application Support/Knowledge` alone. Players and share sheets use temporary decrypted
-copies, cleaned on launch. Android uses `cacheDir/decrypted`.
+connected tool settings and custom instructions. Launch migrates recognized legacy files, and that window
+closes: once the conversion has run, `storageMigrationDone` is set and `acceptsPlainFiles` turns false, so a
+plain file where an encrypted one is expected is no longer read and converted but treated as unreadable and
+moved aside as `.unreadable`. Anyone who can write into the app's folder would otherwise replace the data that
+way. The Mac must leave the system's own `Application Support/Knowledge` alone.
+
+Players, share sheets and exports need a plain copy, so these are written into folders created owner-only
+(`rwx------`) and removed again: when the player closes, when the app goes to the background or terminates,
+and at the next start. Android clears `decrypted`, `exports`, `camera`, `shared` and `legacy` under
+`cacheDir` along with the voice leftovers (`talk-*`, `voice-sample.wav`, `voice-download`);
+`EncryptedStorage.writePrivate` is the single write path. Desktop and Android also **sweep** at start, deleting
+files that no chat, job or base names any more, so a disappearing chat whose process was killed leaves nothing
+behind: the desktop takes media (`media::sweep`) and knowledge folders (`knowledge::sweep`), and Android's
+`sweepOrphans` takes images, audio, videos, data files, molecular records and knowledge folders.
 
 The Mac can use the data protection or login keychain. The legacy native storage key is 32 raw bytes. The
 base64 desktop key is a different value and must not be migrated as a native key. Preserve the old entry until
@@ -40,8 +51,14 @@ changes compare [Swift](../../Blablador/Blablador/KeyHandoff.swift),
 
 The personalized greeting uses `user.name` from the generator's `GET /api/v1/user`.
 [BlabladorAPI.userName](../../Blablador/Blablador/BlabladorAPI.swift) also supports the older Codebase lookup.
-A failed refresh preserves a known name. Switching key or endpoint clears it. Apple retries a missing name as
-the app becomes active.
+Both lookups are gated on the endpoint being Blablador itself (`ChatStore.loadUserName` on Apple,
+`BlabladorApi.isBlabladorEndpoint` on Android, `Api::is_blablador` on the
+[desktop](../../desktop/src/api.rs)): a key for another service must never be sent to
+`token.blablador.fz-juelich.de` or `codebase.helmholtz.cloud`. Gate any new Blablador-specific lookup the same
+way. The address is the fixed `TOKEN_GENERATOR` in the desktop app and in [bla](../../cli/src/plugins/proof.rs)
+rather than whatever an environment variable overrides it to: that override exists for the key handoff, which
+runs before there is a key, and must not redirect a request that carries one. A failed refresh preserves a
+known name. Switching key or endpoint clears it. Apple retries a missing name as the app becomes active.
 
 ## Interactive CLI history on Mac
 
@@ -73,7 +90,8 @@ Mac app receives history through `--chats put`, not from the files.
 
 A custom name from `/rename` or the picker is a separate private `<id>.name` file, so renaming never changes a
 log or the modified time that `bla -c` uses to find the last session. Deleting a session removes both files and
-cannot be undone. The title shown is the custom name, then an imported app title, then the first prompt, then
+cannot be undone, and the desktop app's [Forget everything](#deletion) removes the session of each chat it
+started that way. The title shown is the custom name, then an imported app title, then the first prompt, then
 the id. `bla -r` lists the current project first, using [project_root](../../cli/src/config.rs) except that
 `~/.bla` does not make the home folder one project. `--all` or Ctrl+A shows every project and Mac chats, and an
 exact name resumes without opening the picker.
@@ -132,5 +150,12 @@ disappearing conversation is excluded from saved chats, indexing, search, titles
 removed on a new chat or exit. Check [EphemeralTests](../../Tests/BlabladorTests/EphemeralTests.swift),
 Android `deleteEphemeral` and desktop [model::saved](../../desktop/src/model.rs).
 
-**Forget everything** in the apps clears chat history and memories. `/memory forget all` in the CLI clears
-shared facts, not CLI sessions. Use isolated fixtures for both paths.
+**Forget everything** does not cover the same ground in every client, so check the one you changed:
+
+| Client | What it deletes, and what it keeps |
+| --- | --- |
+| Apple, Android | Every chat with its attachments and search index, and every memory. Knowledge bases, skills, scheduled tasks, MCP servers and custom instructions are **kept**, and the footer in Settings says so. |
+| [Rust desktop](../../desktop/src/app.rs) | The above, plus knowledge bases, custom instructions, molecular jobs and archives, room scans, plain temporary copies and the `bla_session` log and name file of each chat. The API key and settings stay. The confirmation names what goes. |
+| CLI | `/memory forget all` clears shared facts only. CLI sessions are separate; delete those in the picker. |
+
+Use isolated fixtures for every one of these paths.

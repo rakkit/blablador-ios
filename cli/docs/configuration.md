@@ -51,8 +51,16 @@ Choose a mode with `/mode`. Use `/undo` for checkpointed file edits. It cannot r
 
 The **Always** approval is remembered for the project (in `~/.bla/approvals.json`) and covers the program and its
 subcommand: approving `cargo test --release` also allows `cargo test` and `cargo test foo` later, and `npm run
-build` allows `npm run lint`. For anything that deletes, escalates, reaches the network or runs a script
-(`rm`, `sudo`, `curl`, `git push`, `python3 x.py`…) it covers only that exact command.
+build` allows `npm run lint`. Three things stay narrower than that:
+
+- Anything that deletes, escalates, reaches the network or runs a script (`rm`, `sudo`, `curl`, `git push`,
+  `python3 x.py`…) covers **only that exact command**. This is every program that can't be undone, not a short
+  list of examples, so `crontab -l` does not also allow `crontab jobs.txt`, and `git remote -v` does not allow
+  `git remote set-url`.
+- A **read** that asked is remembered for that one path. Approving a look at `~/.ssh/config` allows nothing
+  else to be read.
+- An **MCP tool** asks the first time it is used, whatever the server claims about it, until a rule or Always
+  covers it. See [connected servers](plugins.md#connected-servers).
 
 | Mode | Reads | File changes | Commands |
 |---|---|---|---|
@@ -62,6 +70,16 @@ build` allows `npm run lint`. For anything that deletes, escalates, reaches the 
 | yolo | allowed | allowed | allowed, deny rules aside |
 
 `/yolo` switches to yolo mode for the rest of the session, `/safe` back to default.
+
+"Can't be undone" is decided by [the shared check](../../shared/src/shell.rs), which reads the whole command
+line rather than its first word. It asks when a program that deletes, overwrites or changes the machine is
+given an argument a shell would expand (`$VAR`, backquotes, `*`, `?`) or no path at all, since neither can be
+judged from the text; for `find` with `-delete` or `-exec`; for a redirection that would overwrite a file that
+already exists; and for `sed -i` or `awk -i inplace`, which rewrite a file where it is. Global options do not
+hide a subcommand (`git -C other push` is still a push), wrappers are looked past (`env`, `nice`, `time`,
+`command`, `nohup`, `exec` before an interpreter), and a command reached through a pipe counts (`curl … | sh`).
+Deleting your own scratch files outside the project does not ask, and `launchctl list` and `print` only report.
+A shell can still hide a command in ways no check catches.
 
 Rules in `settings.json` take precedence in the order deny, ask, allow. Yolo skips ask rules.
 
@@ -91,9 +109,15 @@ Other safeguards:
 - **Read before change:** files have to be read before they are changed, and the change is refused if the file
   changed on disk since. Writes go through a temporary file and a rename, so a file is never half-written.
 - **`/undo`:** puts back the files the last turn changed (the checkpoints plugin).
-- **Secrets:** the API key never reaches commands, hooks or plugins (it is removed from their environment) and is
-  never sent over plain http except to this computer.
-- **Session files:** sessions are written readable only by you.
+- **Secrets:** the API key and the Telegram bot tokens never reach commands, hooks or plugins (they are removed
+  from their environment) and the key is never sent over plain http except to this computer. Reading a file that
+  holds credentials asks in every mode but yolo: the usual places (`.ssh`, `.aws`, `.netrc`, `.env`, `*.pem`,
+  `*.key`…), bla's and the apps' own (`~/.bla/.apikey`, `telegram.json`, `mcp.json`, the desktop's `.apiKey` and
+  `.storageKey`) and shell history, which holds every key ever typed at a prompt. A symlink is judged by where it
+  leads, not by its name.
+- **Private files:** sessions, `telegram.json`, `mcp.json` and the key file are created `0600`, readable only by
+  you, and an existing file is narrowed before it is written to (no effect on Windows, where the file inherits
+  your profile's permissions).
 
 ## Settings and trust
 
