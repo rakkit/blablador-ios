@@ -32,6 +32,12 @@ mod picker;
 mod tokens;
 mod stats;
 mod panel;
+mod registry;
+mod pace;
+mod profile;
+mod events;
+mod recipe;
+mod child;
 
 use agent::Agent;
 use config::Settings;
@@ -332,7 +338,9 @@ fn main() {
     }
     let (plugins, warnings) =
         plugins::load(plugins::Options { settings: &settings, cwd: &cwd, api_key: secret::api_key().unwrap_or_default(),
-        model: args.model.clone().unwrap_or_else(|| settings.model.clone()), mode, disabled: &disabled });
+        model: args.model.clone().unwrap_or_else(|| settings.model.clone()), mode, disabled: &disabled,
+        // A hook could never tell a fresh start from a conversation picked up again: this was always "startup".
+        source: if resumed.is_some() { "resume" } else { "startup" } });
     let host = Host::new(plugins);
     let style = Style::stderr();
     for w in warnings.iter().chain(&host.warnings) {
@@ -372,7 +380,25 @@ fn main() {
 
     let session = resumed.unwrap_or_else(|| Session::new(&cwd, args.model.as_deref().unwrap_or(&settings.model)));
 
+    // This conversation is an agent too, so the registry has the parent of whatever it starts and a viewer can
+    // draw the whole tree. A child was given its own id on its command line, so it registers under that instead
+    // of claiming to be a new session.
+    // Held for as long as this conversation runs: dropping it records that the session is over. A child was
+    // handed its own id on its command line and registered itself, so it must not claim to be a new session.
+    let registered = registry::self_id().is_none().then(|| {
+        let id = registry::new_id(registry::Kind::Session);
+        // No name yet: a fresh session has no title until the first prompt, and its id would say nothing a
+        // viewer cannot already see. `name_from` fills it in once there is something to call it.
+        let mut handle =
+            registry::Handle::start(&id, registry::Kind::Session, None, "", args.model.as_deref().unwrap_or(&settings.model));
+        handle.session(&session.id);
+        handle.state(registry::State::Waiting);
+        std::env::set_var(registry::ENV_ID, &id);
+        std::sync::Arc::new(std::sync::Mutex::new(handle))
+    });
+
     let mut agent = Agent::new(host, provider, session, args.model.clone().unwrap_or_else(|| settings.model.clone()));
+    agent.registered = registered.clone();
     agent.effort = args.effort.clone().or(settings.effort.clone());
     agent.max_steps = settings.max_steps.max(1);
     agent.goal_max_steps = settings.goal_max_steps.max(1);
@@ -421,6 +447,8 @@ fn main() {
         // prompt the question.
         plugins::proof::set_json_progress(args.json);
         let mut question = question;
+        // What the user actually asked, kept before a command replaces it with a briefing.
+        let asked = question.clone();
         if let Some(rest) = question.trim().strip_prefix('/') {
             let (name, rest) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
             let (name, rest) = (name.to_string(), rest.trim().to_string());
@@ -439,6 +467,12 @@ fn main() {
                 }
                 None => {}
             }
+        }
+        // Named by what the user asked, not by whatever a command put in front of the model: a slash command
+        // replaces the question with a briefing, and a conversation called "You are the coordinator of a swarm"
+        // is no use to anyone reading a list of agents.
+        if let Some(me) = &agent.registered {
+            me.lock().unwrap().name_from(&asked);
         }
         let result = agent.turn(&question, ui.as_mut());
         agent.finish();
@@ -712,6 +746,7 @@ const CHAT_HELP: &str = "/help         this list
 /autocompact  choose when the conversation is summarised
 /usage        rate limits bla has run into
 /stats        requests and tokens over time, by model
+/jobs         agents and background jobs: what is running, what it spent, and what it did
 /login        give or change the API key
 /model [ID [EFFORT]]  list the provider's models, or switch (shows its context size)
 /models       list the models
@@ -878,10 +913,22 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                         Err(e) => screen.error(&e),
                     }
                 }
-                "context" | "status" | "config" | "usage" | "stats" | "autocompact" => {
-                    // /context is plain output, so scripted and queued input never waits on a window.
+                "context" | "status" | "config" | "usage" | "stats" | "autocompact" | "jobs" => {
+                    // /context and /agents are plain output, so scripted and queued input never waits on a window.
                     if name == "context" {
                         screen.show_page(picker::Panel::simple("Context", panel::context_sections(agent, &settings)));
+                    } else if name == "jobs" {
+                        // A window rather than plain output: the point is to step into a task and read what it
+                        // did, which a printed list cannot do. Background scripts come from the plugin that owns
+                        // them, so one page answers "what is running" whatever kind of thing it is.
+                        let jobs = match (agent.host.immediate())("jobs", "") {
+                            Some(Ok(text)) => Some(text),
+                            _ => None,
+                        };
+                        screen.session_dialog(picker::Dialog::panel(picker::Panel::tabbed(
+                            "Jobs",
+                            vec![picker::Tab { name: "Jobs".into(), views: panel::agent_views(jobs.as_deref()) }],
+                        )));
                     } else if name == "autocompact" {
                         screen.session_dialog(picker::Dialog::panel(panel::autocompact_page(agent, &settings)));
                     } else {
@@ -1081,6 +1128,10 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
             continue;
         }
 
+        // Named by what the user typed. A command's briefing goes to the model but never names the chat.
+        if let Some(me) = &agent.registered {
+            me.lock().unwrap().name_from(input);
+        }
         if let Err(e) = agent.turn(input, &mut screen) {
             screen.error(&e);
         }

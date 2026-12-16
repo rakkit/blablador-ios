@@ -1116,20 +1116,6 @@ Then show the user the final proof and explain its idea in a few sentences.
 
 Use only these tools for Lean and Python, not bash: they know where Lean and Mathlib are.";
 
-/// A proof campaign on the swarm, in place of proof-finder's Kanban rounds: the board is the shared state, workers
-/// take distinct strategies, a verifier settles it with proof_verify.
-const SWARM_GUIDE: &str = "Work on this theorem with a swarm. First, yourself: formalize it and lock it with proof_start \
-exactly as in step 1 below (unless a project is given). Then coordinate, as follows:
-- Give 2 to 4 provers distinct strategies (for example: automation and library search; induction or a direct construction; \
-a decomposition into named lemmas; a counterexample hunt with math_python when it might be false). Name them prover-1… and \
-tell each the project slug and to use only lean_check, lean_search, math_python, proof_status and proof_record_attempt.
-- Add a verifier (alias-large) who reads what provers post, runs proof_verify on promising complete proofs, and reports \
-exactly what failed back to the prover.
-- Provers post proved lemmas on the board (with their Lean code) so others build on them, and record dead ends with \
-proof_record_attempt. When one is stuck, have it split its goal into lemmas and hand some to an idle prover.
-- It is settled only when proof_verify says ACCEPTED. Then stop the swarm, show the user the proof and its idea, and offer \
-to write a paper about it (/proof paper SLUG).";
-
 /// The paper, after proof-finder's Phase C, as a swarm: an author, referees on other models, revisions until they agree.
 const PAPER_GUIDE: &str = "Write a short mathematical paper about this verified result. The result is settled: don't run proof_verify again or change the project's Lean files, only read them. First a draft, fast, by yourself \
 on the chat's model (deepseek-v4.1-flash-at-hzdr by default), then referees on other models.
@@ -1419,21 +1405,27 @@ impl Plugin for Proof {
             ))));
         }
         if let Some(rest) = args.strip_prefix("swarm").filter(|r| r.is_empty() || r.starts_with(' ')).map(str::trim) {
-            if rest.is_empty() {
-                return Some(Err("/proof swarm STATEMENT, or /proof swarm continue SLUG".into()));
-            }
+            // There is one proof team, and it is the `proof` recipe. Briefing a coordinator to raise it from a
+            // paragraph, when `/swarm recipe` raises it from the recipe itself and checks it first, was the same
+            // command written twice with the weaker one better known.
             let task = match rest.strip_prefix("continue").map(str::trim) {
                 Some(slug) => match project(slug) {
-                    Ok(p) => format!("Continue this locked project (skip step 1):\n{}", describe(&p, true)),
+                    Ok(p) => p.slug,
                     Err(e) => return Some(Err(e)),
                 },
-                None => format!("The statement: {rest}"),
+                None => rest.to_string(),
             };
-            return Some(Ok(CommandResult::Prompt(format!(
-                "{SWARM_GUIDE}\n\nStep 1, and the rules every prover follows:\n{GUIDE}\n\n{}\n\n{}\n\n{task}",
-                super::swarm::GUIDE,
-                super::swarm::models_guide()
-            ))));
+            let said = if task.is_empty() {
+                "/swarm recipe proof STATEMENT puts a team on a theorem: two provers on different strategies, a reviewer that \
+                 gates both, and a writer. /swarm recipes lists the teams."
+                    .to_string()
+            } else {
+                format!(
+                    "A team on a theorem is /swarm recipe proof — it raises the provers, the reviewer and the writer itself, and \
+                     checks the team before anything starts. Run:\n\n  /swarm recipe proof {task}"
+                )
+            };
+            return Some(Ok(CommandResult::Output(said)));
         }
         if let Some(slug) = args.strip_prefix("continue").map(str::trim) {
             return Some(project(slug).map(|p| {

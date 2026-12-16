@@ -12,7 +12,7 @@
 ```text
 /proof the sum of the first n odd numbers is n²
 /proof theorem foo (a b : ℝ) (h : 0 < a) : a / (a + b^2 + 1) < 1
-/proof swarm STATEMENT    # several provers and a verifier on one board
+/swarm recipe proof STATEMENT   # several provers and a verifier on one board
 /proof paper SLUG         # a refereed LaTeX paper about a settled project (add `tex` for the source only)
 /proof list               # projects and their verdicts
 /proof continue SLUG      # back to one
@@ -49,11 +49,14 @@ How a proof goes (the prompt `/proof` sends walks the model through it):
    proofs that declare axioms, notation, macros, syntax, `unsafe` or `implemented_by`. The accepted file is
    saved as `Proof.lean` or `Disproof.lean`.
 
-**Hard problems on the swarm.** proof-finder runs Kanban rounds; here `/proof swarm` does it with the
-[swarm](plugins.md#subagents-and-swarms): the chat locks the statement itself, then coordinates 2–4 provers with different strategies
-(automation and library search, induction or a construction, a lemma decomposition, a counterexample hunt) and a
-verifier on alias-large who runs `proof_verify`. Proved lemmas go on the board for the others; dead ends go in
-the ledger. `/proof swarm continue SLUG` puts a team on an existing project.
+**Hard problems on the swarm.** proof-finder runs Kanban rounds; here the `proof`
+[recipe](plugins.md#teams-written-down) does it: `/swarm recipe proof STATEMENT` raises two provers on
+deliberately different strategies (automation and library search; induction or a construction), a reviewer on
+alias-large that gates both and runs `proof_verify`, and a writer that may not edit anything. The chat locks the
+statement itself first, so every prover works on the same claim. Proved lemmas go on the board for the others;
+dead ends go in the ledger. The team is checked before anything starts, so a reviewer that guards nobody is
+refused rather than quietly guarding nothing. `/proof swarm` says the same thing, since the roster lives in the
+recipe rather than in two places.
 
 **A paper afterwards.** Once a project is settled, the model offers `/proof paper SLUG` (proof-finder's Phase C).
 The chat's own model drafts it first, without waiting for a team — `paper/paper.tex` and a plain `README.md` with

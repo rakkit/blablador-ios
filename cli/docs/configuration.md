@@ -116,6 +116,8 @@ the settings below that are lists rather than choices, are edited by hand.
 | `autoCompactWindow` | the budget it may fill, in **tokens**, or `"auto"` to follow whichever model is in use (`"auto"`) |
 | `autoCompactRatio` | what `auto` means: this share of the model's own window, the rest being room for the system prompt, the tools and the reply (`0.85`) |
 | `onModelSwitch` | when a switch leaves the conversation too big for the new model: `"trunc"` drops the oldest messages, `"compact"` summarises them into one. Both say what they did, and the session log keeps everything either way (`"trunc"`) |
+| `maxAgents` | 8 | Agents alive at once, this conversation included. The real governor is requests a minute, which is why this is a setting: many small fast workers and a couple of strong ones draw on different models' limits. |
+| `maxAgentDepth` | 1 | How far agents may nest. 1 lets this conversation start agents; 2 would let those start their own. A tree of agents multiplies requests against one key. |
 | `compactAt` | **superseded** by `autoCompactWindow`. It counted bytes and ignored the model, so the same number meant "never compact" on a small model and "compact constantly" on a large one. Still read, and converted as the bytes it was |
 | `permissions` | above |
 | `hooks` | [Hook events](plugins.md#hooks) |

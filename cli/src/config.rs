@@ -56,6 +56,14 @@ pub struct Settings {
     /// What `auto` means: this share of the model's own context window. The rest is headroom for the system
     /// prompt, the tool schemas and the reply.
     pub auto_compact_ratio: f64,
+    /// How many agents may be alive at once, this conversation included: a swarm member, a `task` child and the
+    /// chat itself all count. The real governor is requests per minute, which is why this is a setting and not
+    /// the fixed eight it used to be — many small fast workers and a couple of strong ones spread across
+    /// different models draw on different limits.
+    pub max_agents: usize,
+    /// How far agents may nest. 1 lets this conversation start agents; 2 would let those start their own. The
+    /// default keeps it flat, because a tree of agents multiplies requests against one key.
+    pub max_agent_depth: usize,
     /// What to do when a model switch leaves the conversation too big for the new model's window:
     /// `trunc` drops the oldest messages, `compact` summarises them into one. Both say what they did. A Blablador alias can
     /// move to a model with a much smaller window, so this can happen without switching models at all.
@@ -81,6 +89,8 @@ impl Default for Settings {
         Settings {
             endpoint: DEFAULT_ENDPOINT.into(),
             model: DEFAULT_MODEL.into(),
+            max_agents: 8,
+            max_agent_depth: 1,
             provider: "openai".into(),
             effort: None,
             max_steps: 600,
@@ -113,9 +123,14 @@ fn read_json(path: &Path) -> Result<Value, String> {
 
 /// The project root: the nearest folder up from `cwd` with `.bla` or `.git`, else `cwd`.
 pub fn project_root(cwd: &Path) -> PathBuf {
+    let home = util::home();
     let mut dir = Some(cwd);
     while let Some(d) = dir {
-        if d.join(".bla").is_dir() || d.join(".git").exists() {
+        // The home directory is never a project. `~/.bla` is the user's own configuration, so treating it as a
+        // project marker made every folder under home that is not a repository inherit it as *project*
+        // settings — which also defeated BLA_HOME, since a test with its own home still picked up the real
+        // `~/.bla/settings.json` from here.
+        if d != home && (d.join(".bla").is_dir() || d.join(".git").exists()) {
             return d.to_path_buf();
         }
         dir = d.parent();
@@ -348,6 +363,28 @@ mod tests {
         assert_eq!(greedy.compact_limit(100_000), 99_000, "never past what the model holds");
         let tiny: Settings = serde_json::from_value(json!({"autoCompactRatio": 0.0})).unwrap();
         assert_eq!(tiny.compact_limit(100_000), 10_000, "still leaves a usable budget");
+    }
+
+    /// `~/.bla` is configuration, not a project. Before this, any folder under home that was not a repository
+    /// walked up to home, found `.bla` there and read the user's own settings as *project* settings — which also
+    /// defeated BLA_HOME, so a test with its own home still picked up the real ones.
+    #[test]
+    fn home_is_never_the_project_root() {
+        let home = util::home();
+        let scratch = home.join("some-folder-that-is-not-a-repository");
+        assert_ne!(project_root(&scratch), home, "home must not be treated as a project");
+        assert_eq!(project_root(&scratch), scratch, "with no marker above it, the folder stands alone");
+    }
+
+    /// A real project is still found, including from a folder inside it.
+    #[test]
+    fn a_marker_above_the_folder_is_the_project_root() {
+        let root = std::env::temp_dir().join(format!("bla-root-{}", util::random_hex(6)));
+        let inner = root.join("src").join("deep");
+        std::fs::create_dir_all(root.join(".bla")).unwrap();
+        std::fs::create_dir_all(&inner).unwrap();
+        assert_eq!(project_root(&inner), root);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

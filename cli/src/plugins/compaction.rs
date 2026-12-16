@@ -4,6 +4,7 @@
 use crate::llm::Message;
 use crate::plugin::{CommandResult, CommandSpec, Ctx, Plugin};
 use crate::util;
+use serde_json::json;
 
 const KEEP_CHARS: usize = 40_000;
 
@@ -180,8 +181,26 @@ impl Plugin for Compaction {
         if used <= limit || used <= *gave_up + *gave_up / 5 {
             return false;
         }
+        // Hooks get a say before the conversation is summarised, and are told afterwards how much it saved.
+        // Compaction is a plugin and so are hooks, so this goes through the core's event bus.
+        let before = messages.len();
+        let refused = crate::events::emit(
+            "PreCompact",
+            &json!({"trigger": "auto", "model": ctx.model, "tokens": used, "limit": limit, "messages": before}),
+        );
+        if let Some(why) = refused.blocked {
+            // A hook refusing compaction means the conversation stays as it is, so do not come straight back
+            // and ask again on the next request.
+            let _ = why;
+            *gave_up = used;
+            return false;
+        }
         let ok = compact(ctx, messages, KEEP_CHARS).is_ok();
         let (after, _) = self.tokens_and_limit(ctx, messages);
+        crate::events::emit(
+            "PostCompact",
+            &json!({"trigger": "auto", "model": ctx.model, "before": used, "after": after, "messages_before": before, "messages_after": messages.len()}),
+        );
         // Summarising is not guaranteed to be enough — a long kept tail can still be over on a small
         // model. Rather than send a request that will be refused, drop the oldest of what is left.
         if after > limit {

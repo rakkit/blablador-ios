@@ -8,7 +8,7 @@ use crate::ui::{Approval, Ui};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// How many times plugins may keep a finished turn going (a Stop hook, a goal), so it can't loop forever.
 const MAX_CONTINUATIONS: usize = 25;
@@ -32,6 +32,9 @@ pub struct Agent {
     pub instructions: Option<String>,
     /// While the user is talking rather than typing: write the answer to be heard.
     pub spoken: bool,
+    /// This conversation's own entry in the agent registry, so its spending is counted beside its children's.
+    /// A bridge that is not a registered agent leaves it unset.
+    pub registered: Option<Arc<Mutex<crate::registry::Handle>>>,
     system: Option<String>,
     always: HashSet<String>,
     turn: usize,
@@ -98,6 +101,7 @@ impl Agent {
             cancel: Arc::new(AtomicBool::new(false)),
             instructions: None,
             spoken: false,
+            registered: None,
             system: None,
             always: HashSet::new(),
             turn: 0,
@@ -144,6 +148,11 @@ impl Agent {
     pub fn finish(&mut self) {
         let ps = self.plugin_session();
         self.host.session_end(&ps);
+        // The turn is over, so this conversation stops counting as working. Whether it is over for good is
+        // decided when its registry handle is dropped.
+        if let Some(me) = &self.registered {
+            me.lock().unwrap().state(crate::registry::State::Waiting);
+        }
     }
 
     /// Runs a slash command a plugin owns. None when no plugin has it.
@@ -166,6 +175,9 @@ impl Agent {
         self.cancel.store(false, Ordering::Relaxed);
         self.turn += 1;
         let turn = self.turn;
+        if let Some(me) = &self.registered {
+            me.lock().unwrap().state(crate::registry::State::Working);
+        }
         let mut text = input.to_string();
         {
             let ps = self.plugin_session();
@@ -249,6 +261,11 @@ impl Agent {
                 // this model's ratio, since bla carries no tokeniser of its own.
                 crate::tokens::record(&self.model, prompt_bytes, usage.input);
                 crate::stats::record_request(&self.session.id, &self.model, usage.input, usage.output);
+                // The registry counts requests, not just tokens: the limit bla runs into is per request, and a
+                // budget has to see this conversation's share of it alongside every agent it started.
+                if let Some(me) = &self.registered {
+                    me.lock().unwrap().spent(usage.input + usage.output);
+                }
                 self.session.record_usage(&self.model, usage.input);
             }
             let calls = reply.message.tool_calls.clone();
@@ -534,7 +551,13 @@ impl Agent {
             }
             let ctx = ToolCtx { cwd: &self.session.cwd, cancel: &self.cancel };
             let results: Vec<ToolOutput> = if batch.len() == 1 {
-                vec![batch[0].tool.run(&batch[0].args, &ctx)]
+                // Putting a question to the user happens here rather than inside the tool: a tool is handed a
+                // folder and a cancel flag, not the terminal, and only the loop has somewhere to ask.
+                match crate::plugins::ask::wanted(batch[0].tool.name(), &batch[0].args) {
+                    Some(Ok(question)) => vec![crate::plugins::ask::answer(&question, ui.choose(&question.text, &question.options))],
+                    Some(Err(why)) => vec![ToolOutput::err(why)],
+                    None => vec![batch[0].tool.run(&batch[0].args, &ctx)],
+                }
             } else {
                 std::thread::scope(|scope| {
                     let handles: Vec<_> = batch.iter().map(|job| scope.spawn(|| job.tool.run(&job.args, &ctx))).collect();

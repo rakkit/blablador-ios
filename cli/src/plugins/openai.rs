@@ -64,7 +64,12 @@ impl OpenAi {
                 .header("Content-Type", "application/json")
                 .send(body.to_string()),
         ) {
-            Ok(r) => Ok(r),
+            Ok(r) => {
+                // It answered, so any hold other agents were waiting out is over: say so once rather than leave
+                // them sitting through the rest of a Retry-After the gateway has stopped enforcing.
+                crate::pace::answered(body["model"].as_str().unwrap_or_default());
+                Ok(r)
+            }
             Err(crate::http::Failure::Status(code, r)) => {
                 // Read before the body is consumed: on a 429 this is the only thing the gateway tells us
                 // about its limits, since it sends no quota headers at all.
@@ -77,6 +82,9 @@ impl OpenAi {
                 if code == 429 {
                     let model = body["model"].as_str().unwrap_or_default();
                     crate::stats::record_limit(model, retry);
+                    // Tell every other agent on this key, so they wait rather than each spending a request to
+                    // be refused the same way.
+                    crate::pace::refused(model, retry);
                     // Limits are counted per model, so say which one and for how long: the next thing the
                     // user wants to know is whether a smaller model would go through right now.
                     let wait = retry.map(|s| format!(" Try again in {s}s.")).unwrap_or_default();

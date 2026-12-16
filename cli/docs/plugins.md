@@ -42,13 +42,15 @@ Safari allows remote automation. Use `/mcp remove NAME` to remove a server. Rest
 
 ## Subagents and swarms
 
-For an independent question, ask the agent to delegate with the `task` tool. Each child starts a fresh
-`bla --json` process. Read-only exploration can run in parallel. General tasks can edit files after the
-parent's permission check. The child returns its result to the parent.
+One `agent` tool starts them, and a name is the only difference. Without one it runs a self-contained job in a
+fresh `bla --json` process and hands back its answer; read-only ones run in parallel, and ones that edit go
+through the parent's permission check first. With a name it joins a shared board as `@name`, keeps its own
+session between wake-ups, and is coordinated with the `swarm_*` tools rather than waited for — the first named
+agent makes the board.
 
-Use `/swarm TASK` for an ongoing team. The coordinator can assign up to eight named members, including
-verifiers. Each worker resumes its own session when mentioned on a shared board. Both kinds of child
-start with the `agents` plugin disabled, so a worker cannot recursively delegate through `task`.
+A [profile](../src/profile.rs) decides what an agent may be, rather than one flag: no agent can start agents of
+its own beyond `maxAgentDepth`, ask the user anything, or change the memory shared with the apps, and the user's
+hooks do not run inside one unless its profile says so.
 
 - **Coordinate.** Use `/swarm board` to read messages and `/swarm tell NAME TEXT` for an individual.
   Workers address `@name`, `@group` or `@all`. For example, `@fix` reaches `@fix-1` and `@fix-2`.
@@ -59,6 +61,44 @@ start with the `agents` plugin disabled, so a worker cannot recursively delegate
   The board, logs and state live under `~/.bla/swarms/<id>/`. Workers sleep between mentions.
 - **Stop.** Use `/swarm stop`. Ending the coordinator session also stops its workers.
   `bla swarm clear` removes finished swarms.
+
+### Teams written down
+
+`/swarm recipes` lists ready-made teams and `/swarm recipe NAME TASK` raises one. A recipe says who exists, what
+each owns, which model each runs on and who verifies whom, as data — so bla creates the roster itself instead of
+asking the coordinator to follow a paragraph. It is checked first: a verifier watching nobody, watching someone
+who is not on the team, or watching itself is refused before anything starts.
+
+Two ship with bla: `proof` (two provers on deliberately different strategies, a reviewer that gates both, and a
+writer that may not edit) and `review` (readers who cannot edit, and a verifier that checks each finding). Add
+your own as JSON in `~/.bla/recipes/`, or in a trusted project's `.bla/recipes/`; a file may replace a built-in
+by using its name. A roster and named phases are data — conditions and loops are not, and belong in the
+coordinator's brief instead.
+
+### Watching them
+
+While agents are working, a strip under the message box lists **main** and each of them with what it is doing.
+With nothing typed, the arrows move through it and Enter opens the one you pick; with anything typed the arrows
+stay the input's. The strip is gone when nothing is running.
+
+`/jobs` shows everything, running or finished: the conversation itself, the agents it started, and background
+shell jobs, with what each has spent, which models are rate limited, and a view per one showing what it was
+woken with, each tool call and what it wrote. `bla swarm` in another terminal is still the live side-by-side
+view of one swarm's members.
+
+### Sharing one key
+
+Blablador counts requests per minute, per key and per exact model name, and says nothing about the budget until
+it refuses. A refusal anywhere is recorded in `BLA_HOME/pace.jsonl` and every agent on that key then waits a
+short hold out or moves to another model, rather than each spending a request to be refused the same way.
+`maxAgents` and `maxAgentDepth` in settings cap how many run at once and how far they nest.
+
+### Results too long to say
+
+`artifact_write` puts a long result in the agent's own folder under `BLA_HOME/agents/<id>/artifacts` and
+`artifact_read` reads any agent's. Writing is narrow so sibling agents cannot overwrite each other by choosing
+the same obvious filename; reading is broad so a verifier can check a worker's report. A read-only agent writing
+one is still read-only as far as your files are concerned.
 
 ## Hooks
 

@@ -16,7 +16,7 @@
 use crate::config::Settings;
 use crate::plugin::Host;
 use crate::plugins::{self, permissions::Mode};
-use crate::plugins::agents::Outcome;
+use crate::child::Outcome;
 use crate::{secret, util};
 use blablador_models::audit::{self as rules, Finding, Roster, Status, Track, Unit, Verdict};
 use serde::{Deserialize, Serialize};
@@ -230,7 +230,7 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
     let only: Vec<String> = ["core-tools", "skills", "memory", "checkpoints", "blablador", "mcp", "web", "agents", "swarm", "processes", "plan", "hooks", "hermes", "proof", "context", "compaction"]
         .map(String::from)
         .to_vec();
-    let (loaded, _) = plugins::load(plugins::Options { settings: &settings, cwd, api_key: key, model: settings.model.clone(), mode: Mode::Careful, disabled: &only });
+    let (loaded, _) = plugins::load(plugins::Options { settings: &settings, cwd, api_key: key, model: settings.model.clone(), source: "startup", mode: Mode::Careful, disabled: &only });
     let host = Host::new(loaded);
     let provider = host.provider(&settings.provider).ok_or("No model provider: the openai plugin is off.")?;
     let served = provider.models()?;

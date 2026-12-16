@@ -50,7 +50,7 @@ plugins are enabled. `/system` is handled directly even though it is absent from
 | `/proof` | via bla | via bla | — | — | A GUI keeps the CLI session for follow-up messages. |
 | `/undo` | File change review | — | — | — | CLI restores checkpoints. Mac can undo recorded file changes. |
 | `/compact` | Automatic | — | Automatic | Automatic | Manual summarization in CLI, threshold-based in Apple and Android. |
-| `/jobs` `/swarm` | — | — | — | — | Background shell jobs and coordinated agents belong to the CLI. |
+| `/jobs` `/swarm` | — | — | — | — | Background shell jobs and coordinated agents belong to the CLI. `/jobs` covers both: the conversation, the agents it started and the shell jobs, with what each has spent, which models are rate limited, and a view per job showing what it did. |
 | `/cron` `/cron-run` | — | — | — | — | Optional Hermes integration. App tasks use a separate scheduler. |
 | `/tools` `/plugins` `/system` | — | — | — | — | Inspect the agent's available tools, plugins or prompt. |
 | `/help` `/exit` | — | — | — | — | CLI help and session controls. Type `/` in a GUI to browse its list. |

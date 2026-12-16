@@ -32,6 +32,11 @@ pub trait Ui {
     fn steer(&mut self) -> Vec<String> {
         Vec::new()
     }
+    /// Puts a question with a few options to the user and waits. None where there is nobody to ask — a `--json`
+    /// run, a Telegram chat, a subagent — so the model is told to decide for itself instead of hanging.
+    fn choose(&mut self, _question: &str, _options: &[String]) -> Option<String> {
+        None
+    }
 }
 
 /// Text safe to print on one line of the terminal: no escape codes, no control characters, no line breaks.
@@ -160,6 +165,31 @@ impl Ui for Terminal {
             "a" | "always" => Approval::Always,
             _ => Approval::No,
         }
+    }
+
+    fn choose(&mut self, question: &str, options: &[String]) -> Option<String> {
+        self.close_line();
+        // The question comes from the model, so it must not be able to hide or redraw this prompt.
+        let s = Style::stderr();
+        eprintln!("{} {}", s.yellow("?"), s.bold(&one_line(question)));
+        for (i, option) in options.iter().enumerate() {
+            eprintln!("  {}. {}", i + 1, one_line(option));
+        }
+        eprint!("  Which? [1-{}] › ", options.len());
+        let _ = std::io::stderr().flush();
+        let answer = read_answer();
+        if answer.trim().is_empty() {
+            eprintln!("(no one to answer)");
+            return None;
+        }
+        // A number, or the start of an option's own words, so typing "rebase" works as well as "1".
+        let typed = answer.trim().to_lowercase();
+        typed
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n >= 1 && *n <= options.len())
+            .map(|n| options[n - 1].clone())
+            .or_else(|| options.iter().find(|o| o.to_lowercase().starts_with(&typed)).cloned())
     }
 
     fn notice(&mut self, text: &str) {

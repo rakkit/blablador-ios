@@ -292,6 +292,11 @@ impl Plugin for Processes {
             CommandSpec { name: "audit".into(), help: "a security audit by several models, in the background (/audit --help)".into() },
         ]
     }
+    /// Listing the jobs changes nothing and needs no model, so the page that shows everything running can ask
+    /// for it directly rather than taking a turn to find out.
+    fn command_now(&self, name: &str, _args: &str) -> Option<Result<String, String>> {
+        (name == "jobs").then(|| Ok(self.jobs.listing()))
+    }
     fn command(&self, ctx: &Ctx, name: &str, args: &str, _messages: &mut Vec<crate::llm::Message>) -> Option<Result<CommandResult, String>> {
         match name {
             "jobs" => Some(Ok(CommandResult::Output(self.jobs.listing()))),

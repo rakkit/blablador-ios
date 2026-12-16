@@ -1,7 +1,8 @@
 //! The built-in plugins and the list a session starts with. Each can be turned off with
 //! `"plugins": {"disabled": [...]}` or `--no-plugin NAME`, the provider and the core tools included.
 
-pub mod agents;
+pub mod artifacts;
+pub mod ask;
 pub mod blablador;
 pub mod checkpoints;
 pub mod compaction;
@@ -38,8 +39,9 @@ pub const BUILT_IN: &[(&str, &str)] = &[
     ("plan", "update_plan checklists and /goal: keep working until a goal is reached"),
     ("blablador", "Blablador's other models as tools: vision, OCR, image generation, transcription"),
     ("web", "web_search on Blablador's SearXNG and read_page for public pages and PDFs"),
-    ("agents", "Subagents: the task tool runs a fresh bla on a self-contained job, read-only ones in parallel"),
-    ("swarm", "/swarm TASK: named workers and a verifier split a task and talk on one shared board; /swarm board"),
+    ("artifacts", "A place for results too long to say: artifact_write, artifact_read, artifact_list"),
+    ("ask", "ask_user: put a question to the user with a few options instead of burying it in a paragraph"),
+    ("swarm", "The agent tool, and teams of named agents on one shared board: /swarm, /swarm recipes"),
     ("processes", "Background shell jobs (dev servers, watchers, long builds): bash_background, bash_output, bash_kill; /jobs"),
     ("proof", "Lean 4 theorem proving with Mathlib: /proof, lean_check, lean_search, math_python, proof_verify"),
     ("hermes", "Hermes' scheduled jobs: cron_list, cron_edit, cron_state, cron_runs; /cron"),
@@ -55,6 +57,8 @@ pub struct Options<'a> {
     /// The chat's model, which look_at_image tries first.
     pub model: String,
     pub mode: permissions::Mode,
+    /// How the session began: startup, resume, clear or compact. Reported to the SessionStart hook.
+    pub source: &'a str,
     pub disabled: &'a [String],
 }
 
@@ -87,10 +91,16 @@ pub fn load(o: Options) -> (Vec<Arc<dyn Plugin>>, Vec<String>) {
         plugins.push(Arc::new(context::Context));
     }
     if on("hooks") {
-        let hooks = hooks::Hooks::new(&s.hooks);
+        let hooks = Arc::new(hooks::Hooks::with_source(&s.hooks, o.source));
         if !hooks.is_empty() {
-            plugins.push(Arc::new(hooks));
+            // Also the listener for events other plugins announce, such as compaction, which has nowhere else
+            // to fire from: both it and hooks are plugins.
+            hooks::listen_for_events(hooks.clone());
+            plugins.push(hooks);
         }
+    } else {
+        // Nothing runs the user's hooks in this process, so nothing should answer for them either.
+        crate::events::silence();
     }
     if on("skills") {
         let (own, dirs) = skills::Skills::default_dirs(o.cwd, s.project_trusted);
@@ -112,11 +122,14 @@ pub fn load(o: Options) -> (Vec<Arc<dyn Plugin>>, Vec<String>) {
     if on("hermes") && hermes::Hermes::present() {
         plugins.push(Arc::new(hermes::Hermes));
     }
-    if on("agents") {
-        plugins.push(Arc::new(agents::Agents::new(&o.model)));
+    if on("ask") {
+        plugins.push(Arc::new(ask::Ask));
+    }
+    if on("artifacts") {
+        plugins.push(Arc::new(artifacts::Artifacts));
     }
     if on("swarm") {
-        plugins.push(Arc::new(swarm::Swarm::new(&o.model)));
+        plugins.push(Arc::new(swarm::Swarm::new(&o.model, o.settings.max_agents, o.settings.max_agent_depth, o.cwd, s.project_trusted)));
     }
     if on("mcp") {
         let mcp = mcp::Mcp::new(&crate::config::project_root(o.cwd), s.project_trusted);

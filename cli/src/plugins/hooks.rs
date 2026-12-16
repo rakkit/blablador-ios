@@ -29,6 +29,12 @@ pub struct Hooks {
     events: Vec<(String, Vec<Hook>)>,
     start_context: Mutex<String>,
     stop_active: Mutex<bool>,
+    /// How this session began: startup, resume, clear or compact. It was always reported as "startup", so a
+    /// hook could not tell a fresh start from a conversation being picked up again.
+    source: String,
+    /// The session a plugin-announced event belongs to. Events from other plugins arrive without one, so the
+    /// id and folder of the conversation in hand are remembered when it starts.
+    current: Mutex<Option<(String, std::path::PathBuf)>>,
 }
 
 /// The tool's name as Claude Code spells it, so matchers written for it still match.
@@ -55,7 +61,8 @@ struct Outcome {
 }
 
 impl Hooks {
-    pub fn new(config: &Value) -> Hooks {
+    /// `source` says how the session began, for the `SessionStart` event.
+    pub fn with_source(config: &Value, source: &str) -> Hooks {
         let mut events = Vec::new();
         if let Some(map) = config.as_object() {
             for (event, groups) in map {
@@ -71,25 +78,31 @@ impl Hooks {
                 events.push((event.clone(), hooks));
             }
         }
-        Hooks { events, start_context: Mutex::new(String::new()), stop_active: Mutex::new(false) }
+        Hooks { events, start_context: Mutex::new(String::new()), stop_active: Mutex::new(false), source: source.to_string(), current: Mutex::new(None) }
     }
 
     pub fn is_empty(&self) -> bool {
         self.events.iter().all(|(_, h)| h.is_empty())
     }
 
-    fn run(&self, event: &str, tool: Option<&str>, session: &Session, mut input: Value) -> Outcome {
+    fn run(&self, event: &str, tool: Option<&str>, session: &Session, input: Value) -> Outcome {
+        self.fire(event, tool, &session.id, session.cwd, input)
+    }
+
+    /// Runs the hooks for an event. Split from `run` so an event announced by another plugin, which has no
+    /// Session to hand, still reaches the same hooks with the same payload.
+    fn fire(&self, event: &str, tool: Option<&str>, session_id: &str, cwd: &std::path::Path, mut input: Value) -> Outcome {
         let mut outcome = Outcome { blocked: None, decision: None, context: String::new() };
         let Some((_, hooks)) = self.events.iter().find(|(e, _)| e == event) else { return outcome };
-        input["session_id"] = json!(session.id);
-        input["cwd"] = json!(session.cwd);
+        input["session_id"] = json!(session_id);
+        input["cwd"] = json!(cwd);
         input["hook_event_name"] = json!(event);
         let payload = input.to_string();
         let cancel = AtomicBool::new(false);
         for hook in hooks.iter().filter(|h| tool.map(|t| matches(&h.matcher, t)).unwrap_or(true)) {
             let (shell, flag) = util::shell();
             let mut cmd = Command::new(shell);
-            cmd.arg(flag).arg(&hook.command).current_dir(session.cwd).env("BLA_PROJECT_DIR", session.cwd).env("CLAUDE_PROJECT_DIR", session.cwd);
+            cmd.arg(flag).arg(&hook.command).current_dir(cwd).env("BLA_PROJECT_DIR", cwd).env("CLAUDE_PROJECT_DIR", cwd);
             let done = match util::run(cmd, payload.as_bytes(), Duration::from_secs(hook.timeout), &cancel) {
                 Ok(d) => d,
                 Err(e) => {
@@ -142,6 +155,19 @@ impl Hooks {
     }
 }
 
+/// Makes this the thing that runs the user's hooks for events other plugins announce, such as compaction. One
+/// listener, because there is one set of hooks.
+pub fn listen_for_events(hooks: std::sync::Arc<Hooks>) {
+    crate::events::listen(Box::new(move |event, payload| {
+        let Some((id, cwd)) = hooks.current.lock().unwrap().clone() else { return crate::events::Outcome::default() };
+        let outcome = hooks.fire(event, None, &id, &cwd, payload.clone());
+        crate::events::Outcome {
+            blocked: outcome.blocked,
+            context: (!outcome.context.trim().is_empty()).then(|| outcome.context.trim().to_string()),
+        }
+    }));
+}
+
 impl Plugin for Hooks {
     fn name(&self) -> &str {
         "hooks"
@@ -150,7 +176,8 @@ impl Plugin for Hooks {
         "Shell hooks at session start, prompt, tool calls and stop (Claude Code format)"
     }
     fn session_start(&self, session: &Session) {
-        let outcome = self.run("SessionStart", None, session, json!({"source": "startup"}));
+        *self.current.lock().unwrap() = Some((session.id.to_string(), session.cwd.to_path_buf()));
+        let outcome = self.run("SessionStart", None, session, json!({"source": self.source}));
         *self.start_context.lock().unwrap() = outcome.context;
     }
     fn system_prompt(&self, _session: &Session, sections: &mut Vec<String>) {
@@ -202,6 +229,18 @@ impl Plugin for Hooks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A hook could not tell a fresh start from a conversation picked up again: the source was always
+    /// "startup", whatever had happened.
+    #[test]
+    fn the_session_start_source_is_what_actually_happened() {
+        let config = json!({"SessionStart": [{"hooks": [{"command": "true"}]}]});
+        assert_eq!(Hooks::with_source(&config, "resume").source, "resume");
+        assert_eq!(Hooks::with_source(&config, "compact").source, "compact");
+        assert_eq!(Hooks::with_source(&config, "startup").source, "startup");
+    }
+
+    use super::*;
     use crate::plugins::core_tools::CoreTools;
 
     #[test]
@@ -211,13 +250,13 @@ mod tests {
         }
         let cwd = std::env::temp_dir();
         let session = Session { id: "s", cwd: &cwd, interactive: false, measured: None, measured_at: 0 };
-        let hooks = Hooks::new(&json!({
+        let hooks = Hooks::with_source(&json!({
             "PreToolUse": [
                 {"matcher": "Bash", "hooks": [{"type": "command", "command": "grep -q 'rm -rf' && { echo 'no rm -rf' >&2; exit 2; } || exit 0"}]},
                 {"matcher": "Write|Edit", "hooks": [{"type": "command", "command": "echo '{\"hookSpecificOutput\": {\"permissionDecision\": \"ask\", \"permissionDecisionReason\": \"check\"}}'"}]}
             ],
             "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "echo extra"}]}]
-        }));
+        }), "startup");
         let tools = CoreTools::new().tools();
         let bash = tools.iter().find(|t| t.name() == "bash").unwrap();
         let write = tools.iter().find(|t| t.name() == "write").unwrap();

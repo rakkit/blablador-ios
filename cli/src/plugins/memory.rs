@@ -401,6 +401,12 @@ impl Plugin for Memory {
         "the long-term memory shared with the Blablador apps, frozen into each session's prompt"
     }
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        // An agent whose profile only reads still knows what is remembered — the prompt below carries it — but
+        // it is not given the tool that changes it. What is remembered reaches every later session, and an agent
+        // reading web pages and command output is the last thing that should be able to add to it.
+        if !crate::profile::may_write_memory() {
+            return vec![Arc::new(SearchChats)];
+        }
         vec![Arc::new(MemoryTool { store: self.store.clone() }), Arc::new(SearchChats)]
     }
     fn commands(&self) -> Vec<CommandSpec> {

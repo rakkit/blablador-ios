@@ -200,6 +200,14 @@ struct Question {
     answer: Sender<Approval>,
 }
 
+/// A question the model put to the user, with its own options rather than the approval prompt's fixed three.
+/// Separate from `Question` because that one answers "may this tool run"; this one answers "which of these".
+struct Choice {
+    text: String,
+    options: Vec<String>,
+    answer: Sender<Option<String>>,
+}
+
 /// Where things were drawn, for the mouse.
 #[derive(Default)]
 struct Hits {
@@ -209,6 +217,8 @@ struct Hits {
     input: Rect,
     buttons: Vec<(Rect, Approval)>,
     suggestions: Vec<(Rect, usize)>,
+    /// Each option of an open question, with the index it stands for.
+    choices: Vec<(Rect, usize)>,
     /// The open picker's box, and each of its rows with the index of the choice it shows.
     picker: Option<Rect>,
     picks: Vec<(Rect, usize)>,
@@ -308,6 +318,13 @@ struct State {
     /// Messages sent with /steer during an answer, for the agent to pick up at its next step.
     steering: Vec<String>,
     question: Option<Question>,
+    choice: Option<Choice>,
+    /// The agents working for this conversation right now, as name and what each is doing. Refreshed on the
+    /// clock rather than on every keystroke: it comes off disk, and only changes when an agent does.
+    running: Vec<(String, String)>,
+    looked: Option<Instant>,
+    /// Which row of the strip is picked: 0 is main, then one per agent.
+    agent_row: usize,
     selected_button: usize,
     commands: Vec<(String, String)>,
     suggestion: usize,
@@ -367,6 +384,10 @@ impl State {
             queued: Vec::new(),
             steering: Vec::new(),
             question: None,
+            choice: None,
+            running: Vec::new(),
+            looked: None,
+            agent_row: 0,
             selected_button: 0,
             commands: Vec::new(),
             now: None,
@@ -482,6 +503,10 @@ impl Screen {
             queued: Vec::new(),
             steering: Vec::new(),
             question: None,
+            choice: None,
+            running: Vec::new(),
+            looked: None,
+            agent_row: 0,
             selected_button: 0,
             commands: Vec::new(),
             now: None,
@@ -865,6 +890,19 @@ impl Ui for Screen {
                 }
             }
         });
+    }
+
+    fn choose(&mut self, question: &str, options: &[String]) -> Option<String> {
+        let (send, receive) = channel();
+        let options = options.to_vec();
+        self.with(|s| {
+            s.choice = Some(Choice { text: question.to_string(), options, answer: send });
+            s.selected_button = 0;
+            s.top = None;
+        });
+        // Blocks this turn until the user answers, exactly as the approval prompt does. A closed channel means
+        // the screen went away, which is the same as nobody answering.
+        receive.recv().unwrap_or(None)
     }
 
     fn approve(&mut self, name: &str, summary: &str, reason: &str) -> Approval {
@@ -1299,12 +1337,32 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
     let input_rows = input_height(&s.input, inner_width);
 
     let mut bottom: Vec<(u16, &str)> = Vec::new();
+    // Who is working, re-read about once a second: it comes off disk and only changes when an agent does.
+    if s.looked.is_none_or(|at| at.elapsed() > Duration::from_millis(900)) {
+        s.looked = Some(Instant::now());
+        let me = crate::registry::self_id();
+        s.running = crate::registry::all()
+            .into_iter()
+            .filter(|a| a.state == crate::registry::State::Working && Some(&a.id) != me.as_ref())
+            .map(|a| {
+                let name = if a.name.trim().is_empty() { a.kind.label().to_string() } else { a.name.clone() };
+                (crate::util::clip(&name, 18).to_string(), crate::util::clip(&a.doing, 36).to_string())
+            })
+            .take(5)
+            .collect();
+        s.agent_row = s.agent_row.min(s.running.len());
+    }
     let status_h = if s.busy || s.toast.is_some() { 1 } else { 0 };
     let voice_h = if s.voice.is_some() { 1 } else { 0 };
     let question_h = if s.question.is_some() { 5 } else { 0 };
+    let choice_h = s.choice.as_ref().map(|c| c.options.len() as u16 + 4).unwrap_or(0);
     let queue_h = (s.queued.len() + s.steering.len()).min(3) as u16;
+    // main, plus whatever agents are working right now. Nothing is shown when nothing is running: a strip that
+    // is always there is furniture, and the point is to notice when something else is going on.
+    let running = s.running.clone();
+    let agents_h = if running.is_empty() { 0 } else { running.len() as u16 + 1 };
     bottom.push((status_h, "status"));
-    let below = status_h + voice_h + question_h + queue_h + input_rows + 2 + 1;
+    let below = status_h + voice_h + question_h + choice_h + agents_h + queue_h + input_rows + 2 + 1;
     let transcript = Rect { x: 0, y: 0, width: area.width, height: area.height.saturating_sub(below) };
     let mut y = transcript.height;
 
@@ -1442,6 +1500,57 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
             x += w + 2;
         }
         y += question_h;
+    }
+
+    // main and the agents working for it, with the selected one marked. /jobs opens the one you pick.
+    if agents_h > 0 {
+        let here = Line::from(vec![
+            Span::styled(if s.agent_row == 0 { "● " } else { "○ " }, Style::default().fg(ACCENT)),
+            Span::styled("main", if s.agent_row == 0 { Style::default().add_modifier(Modifier::BOLD) } else { dim }),
+        ]);
+        frame.render_widget(Paragraph::new(here), Rect { x: 2, y, width: area.width.saturating_sub(2), height: 1 });
+        y += 1;
+        for (i, (name, what)) in running.iter().enumerate() {
+            let picked = s.agent_row == i + 1;
+            let line = Line::from(vec![
+                Span::styled(if picked { "● " } else { "○ " }, Style::default().fg(ACCENT)),
+                Span::styled(name.clone(), if picked { Style::default().add_modifier(Modifier::BOLD) } else { dim }),
+                Span::styled(format!("  {what}"), dim),
+            ]);
+            frame.render_widget(Paragraph::new(line), Rect { x: 2, y, width: area.width.saturating_sub(2), height: 1 });
+            y += 1;
+        }
+    }
+
+    // A question from the model, with its own options.
+    if let Some(c) = &s.choice {
+        let r = Rect { x: 0, y, width: area.width, height: choice_h };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(ACCENT))
+            .title(Span::styled(" Which? ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)));
+        let inner = block.inner(r);
+        frame.render_widget(block, r);
+        // The question is the model's text, so it is cleaned before it is drawn: it must not redraw this box.
+        frame.render_widget(
+            Paragraph::new(Span::styled(clean(&c.text), Style::default().add_modifier(Modifier::BOLD))),
+            Rect { height: 1, ..inner },
+        );
+        for (i, option) in c.options.iter().enumerate() {
+            let style = if i == s.selected_button {
+                Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            let row = Rect { y: inner.y + 2 + i as u16, height: 1, ..inner };
+            if row.y < inner.bottom() {
+                let label = format!(" {}. {} ", i + 1, clean(option));
+                frame.buffer_mut().set_string(row.x, row.y, &label, style);
+                hits.choices.push((Rect { width: label.width() as u16, ..row }, i));
+            }
+        }
+        y += choice_h;
     }
 
     // Messages waiting for the answer to end, and steers waiting for its next step.
@@ -1851,6 +1960,16 @@ fn answer(s: &mut State, a: Approval) {
     }
 }
 
+/// Answers an open question, by the index of an option or not at all.
+fn chose(s: &mut State, which: Option<usize>) {
+    if let Some(c) = s.choice.take() {
+        let picked = which.and_then(|i| c.options.get(i).cloned());
+        let said = picked.clone().unwrap_or_else(|| "left to the model".to_string());
+        let _ = c.answer.send(picked);
+        s.push(Item::new(Kind::Notice, format!("{} — {said}", clean(&c.text))));
+    }
+}
+
 fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &AtomicBool) {
     if let Some((picker, send)) = &mut s.sessions {
         match picker.key(k) {
@@ -1868,6 +1987,32 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
     let shift = k.modifiers.contains(KeyModifiers::SHIFT);
     if !(ctrl && k.code == KeyCode::Char('c')) {
         s.quit_armed = None;
+    }
+    if let Some(c) = &s.choice {
+        let most = c.options.len().saturating_sub(1);
+        match k.code {
+            KeyCode::Up | KeyCode::Left | KeyCode::BackTab => s.selected_button = s.selected_button.saturating_sub(1),
+            KeyCode::Down | KeyCode::Right | KeyCode::Tab => s.selected_button = (s.selected_button + 1).min(most),
+            // The number of an option, so a question with three answers takes 1, 2 or 3.
+            KeyCode::Char(d) if d.is_ascii_digit() && d != '0' => {
+                let i = d as usize - '1' as usize;
+                if i <= most {
+                    s.selected_button = i;
+                    chose(s, Some(i));
+                }
+            }
+            KeyCode::Enter => {
+                let i = s.selected_button.min(most);
+                chose(s, Some(i))
+            }
+            // Declining is an answer too: the model is told to decide for itself rather than left waiting.
+            KeyCode::Esc => chose(s, None),
+            KeyCode::Char('c') if ctrl => chose(s, None),
+            KeyCode::PageUp => scroll(s, -(s.hits.transcript.height as isize - 2)),
+            KeyCode::PageDown => scroll(s, s.hits.transcript.height as isize - 2),
+            _ => {}
+        }
+        return;
     }
     if s.question.is_some() {
         match k.code {
@@ -2029,6 +2174,18 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
         }
         KeyCode::Enter if shift || alt => insert(s, "\n"),
         KeyCode::Char('j') if ctrl => insert(s, "\n"),
+        // Enter on a picked agent opens it: the strip says what is running, and this is how you go and look.
+        KeyCode::Enter if s.input.is_empty() && s.agent_row > 0 && s.agent_row <= s.running.len() => {
+            let wanted = s.running[s.agent_row - 1].0.clone();
+            let views = crate::panel::agent_views(None);
+            let at = views.iter().position(|v| v.name == wanted).unwrap_or(0);
+            let mut panel = crate::picker::Panel::tabbed("Jobs", vec![crate::picker::Tab { name: "Jobs".into(), views }]);
+            panel.sub = at;
+            // Nothing is waiting on an answer: this opens a page to read, and closing it answers nobody.
+            let (send, _) = channel();
+            s.sessions = Some((crate::picker::Dialog::panel(panel), send));
+            s.agent_row = 0;
+        }
         KeyCode::Enter if s.cursor > 0 && s.input.get(s.cursor - 1) == Some(&'\\') => {
             s.input.remove(s.cursor - 1);
             s.cursor -= 1;
@@ -2162,6 +2319,15 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
             s.toast("Back in the box: Enter queues it again, Ctrl-X Ctrl-S sends it now.");
         }
         KeyCode::Down if shift => scroll(s, 1),
+        // With agents working and nothing typed, the arrows move through the strip under the box: main, then
+        // each of them. With anything typed they stay what they were — moving the cursor and browsing history —
+        // because taking those away to switch agents would be a bad trade.
+        KeyCode::Down if s.input.is_empty() && !s.running.is_empty() && s.agent_row < s.running.len() => {
+            s.agent_row += 1;
+        }
+        KeyCode::Up if s.input.is_empty() && !s.running.is_empty() && s.agent_row > 0 => {
+            s.agent_row -= 1;
+        }
         KeyCode::Up => {
             let width = s.hits.input.width.max(4) as usize;
             let layout = input_layout(&s.input, width);
@@ -2810,6 +2976,39 @@ mod tests {
         s.set_input("and then the tests");
         key(&mut s, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx, &cancel);
         assert_eq!(s.queued, ["and then the tests"]);
+    }
+
+    /// The strip under the box takes the arrows only when nothing is typed. Browsing history and moving the
+    /// cursor are worth more than switching agents, so they keep the keys whenever there is any input.
+    #[test]
+    fn the_agent_strip_only_takes_the_arrows_when_the_box_is_empty() {
+        let (tx, _rx) = channel();
+        let cancel = AtomicBool::new(false);
+        let press = |s: &mut State, code| key(s, KeyEvent::new(code, KeyModifiers::NONE), &tx, &cancel);
+        let mut s = State::empty();
+        s.running = vec![("parser".into(), "grep".into()), ("tests".into(), "cargo test".into())];
+
+        // Empty box: down walks main → parser → tests, and stops at the end.
+        press(&mut s, KeyCode::Down);
+        assert_eq!(s.agent_row, 1);
+        press(&mut s, KeyCode::Down);
+        assert_eq!(s.agent_row, 2);
+        press(&mut s, KeyCode::Down);
+        assert_eq!(s.agent_row, 2, "nothing below the last one");
+        press(&mut s, KeyCode::Up);
+        assert_eq!(s.agent_row, 1);
+
+        // Anything typed and the arrows go back to the input, leaving the strip where it was.
+        s.set_input("some text");
+        press(&mut s, KeyCode::Down);
+        assert_eq!(s.agent_row, 1, "the box keeps its keys");
+        s.set_input("");
+
+        // With nothing running there is no strip, so the arrows are the input's as usual.
+        s.running.clear();
+        s.agent_row = 0;
+        press(&mut s, KeyCode::Down);
+        assert_eq!(s.agent_row, 0);
     }
 
     #[test]

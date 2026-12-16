@@ -379,12 +379,199 @@ fn models_sections(stats: &crate::stats::Stats, days: Option<i64>) -> Sections {
 }
 
 /// Every page, with the date ranges worked out in advance so `r` is instant.
+/// Every agent this bla knows about, as a tree, with what each is spending. Until there was one record for all
+/// of them, a fan-out run left no trace at all and a swarm could only be watched one swarm at a time.
+pub fn agent_sections(jobs: Option<&str>) -> Sections {
+    let agents = crate::registry::all();
+    let mut out: Sections = Vec::new();
+
+    let live = agents.iter().filter(|a| a.state.live()).count();
+    let requests: u64 = agents.iter().map(|a| a.requests).sum();
+    let tokens: u64 = agents.iter().map(|a| a.tokens).sum();
+    out.push((
+        "Now".into(),
+        vec![Row::Grid(vec![
+            ("Running".into(), live.to_string()),
+            ("Known".into(), agents.len().to_string()),
+            ("Requests".into(), group(requests)),
+            ("Tokens".into(), group(tokens)),
+        ])],
+    ));
+
+    // Rate limits are the thing that actually stops a swarm, and the only word the endpoint gives is a refusal.
+    let waiting = crate::pace::waiting();
+    let limits = if waiting.is_empty() {
+        vec![Row::Note("No model is rate limited right now.".into())]
+    } else {
+        waiting
+            .iter()
+            .map(|(model, left)| Row::Pair("Held", format!("{model} · {}s left", left.as_secs())))
+            .collect()
+    };
+    out.push(("Rate limits".into(), limits));
+
+    // An agent is one kind of thing running in the background; a script started with bash_background is another,
+    // and someone looking for "what is running" wants both in one place.
+    if let Some(text) = jobs {
+        let rows: Vec<Row> = match text.trim() {
+            "" | "No background jobs." => vec![Row::Note("No background jobs.".into())],
+            listed => listed.lines().map(|l| Row::Note(l.trim().to_string())).collect(),
+        };
+        out.push(("Jobs".into(), rows));
+    }
+
+    if agents.is_empty() {
+        out.push(("Agents".into(), vec![Row::Note("Nothing has run yet.".into())]));
+        return out;
+    }
+
+    // Children under their parent, so who started what is visible. Anything whose parent is not in the record
+    // is shown at the top rather than dropped.
+    let known: std::collections::HashSet<&str> = agents.iter().map(|a| a.id.as_str()).collect();
+    let mut rows = Vec::new();
+    let mut draw: Vec<(usize, &crate::registry::Agent)> = Vec::new();
+    for agent in agents.iter().filter(|a| a.parent.as_deref().is_none_or(|p| !known.contains(p))) {
+        draw.push((0, agent));
+        let mut stack = vec![(1usize, agent.id.as_str())];
+        while let Some((depth, parent)) = stack.pop() {
+            for child in agents.iter().filter(|a| a.parent.as_deref() == Some(parent)) {
+                draw.push((depth, child));
+                stack.push((depth + 1, child.id.as_str()));
+            }
+        }
+    }
+    for (depth, agent) in draw {
+        let indent = "  ".repeat(depth.min(4));
+        // Running first, so a glance down the column finds what is still going.
+        let mark = match agent.state {
+            crate::registry::State::Working => "●",
+            crate::registry::State::Waiting | crate::registry::State::Starting => "○",
+            _ => "·",
+        };
+        let doing = if agent.doing.is_empty() { String::new() } else { format!(" · {}", agent.doing) };
+        let spent = if agent.requests == 0 { "nothing yet".into() } else { format!("{} req, {} tok", agent.requests, group(agent.tokens)) };
+        rows.push(Row::Note(format!(
+            "{indent}{mark} {} · {} · {} · {spent}{doing}",
+            crate::util::clip(&describe(agent), 34),
+            agent.state.label(),
+            crate::util::clip(&agent.model, 24),
+        )));
+    }
+    out.push(("Agents".into(), rows));
+    out
+}
+
+/// What one agent has been doing, read from the events it wrote. A list of agents is a directory, not a
+/// monitor: the point of knowing an agent exists is being able to look at what it did.
+pub fn agent_events(id: &str, most: usize) -> Sections {
+    let Ok(text) = std::fs::read_to_string(crate::registry::log_of(id)) else {
+        return vec![("Events".into(), vec![Row::Note("Nothing recorded for this agent.".into())])];
+    };
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        let kind = v["type"].as_str().unwrap_or_default();
+        let row = match kind {
+            // What it was woken with, which is the thing you most want to see first.
+            "wake" => Some(format!("woken on {} · {}", v["model"].as_str().unwrap_or("?"), crate::util::clip(v["prompt"].as_str().unwrap_or_default(), 160))),
+            "tool_start" => Some(format!("· {} {}", v["name"].as_str().unwrap_or_default(), crate::util::clip(v["summary"].as_str().unwrap_or_default(), 120))),
+            "text" => v["text"].as_str().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).map(|t| crate::util::clip(&t, 200).to_string()),
+            "error" => Some(format!("error: {}", crate::util::clip(v["text"].as_str().unwrap_or_default(), 160))),
+            "usage" => Some(format!(
+                "spent {} in, {} out",
+                group(v["input"].as_u64().unwrap_or(0)),
+                group(v["output"].as_u64().unwrap_or(0))
+            )),
+            _ => None,
+        };
+        if let Some(row) = row {
+            rows.push(Row::Note(row));
+        }
+    }
+    // The end is the interesting part of a log.
+    let skip = rows.len().saturating_sub(most);
+    let rows = if skip > 0 { rows.split_off(skip) } else { rows };
+    vec![("Events".into(), if rows.is_empty() { vec![Row::Note("Nothing recorded for this agent.".into())] } else { rows })]
+}
+
+/// What to call an agent. Its own name where it has one; otherwise what kind it is and enough of its id to tell
+/// two apart, because a list of four rows all reading "session" names nothing.
+fn describe(agent: &crate::registry::Agent) -> String {
+    if !agent.name.trim().is_empty() {
+        return agent.name.clone();
+    }
+    let tail: String = agent.id.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+    format!("{} {tail}", agent.kind.label())
+}
+
+/// What a conversation has been saying, read back from its own session file. A `task` child or a swarm member
+/// writes an event log; a session does not, because its events are the screen you are looking at — but stepping
+/// into one still has to show something, or the view is a dead end.
+fn session_lines(session: &str, most: usize) -> Vec<Row> {
+    let path = crate::util::bla_home().join("sessions").join(format!("{session}.jsonl"));
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return vec![Row::Note("Nothing recorded for this conversation.".into())];
+    };
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        let message = &v["message"];
+        let who = message["role"].as_str().unwrap_or_default();
+        let said = message["content"].as_str().unwrap_or_default().trim();
+        if said.is_empty() || !matches!(who, "user" | "assistant") {
+            continue;
+        }
+        let mark = if who == "user" { "›" } else { "·" };
+        rows.push(Row::Note(format!("{mark} {}", crate::util::clip(said, 160))));
+    }
+    let skip = rows.len().saturating_sub(most);
+    let rows = if skip > 0 { rows.split_off(skip) } else { rows };
+    if rows.is_empty() {
+        vec![Row::Note("Nothing said yet.".into())]
+    } else {
+        rows
+    }
+}
+
+/// The Agents tab: everything at once, then one view per agent, so you can step into the one you care about with
+/// ← and → instead of only reading a list of names. Every agent gets one — a view that exists for some of them
+/// and not others is worse than none, because the arrows then do nothing and nothing says why.
+pub fn agent_views(jobs: Option<&str>) -> Vec<View> {
+    let mut views = vec![View { name: "All".into(), periods: vec![agent_sections(jobs)] }];
+    for agent in crate::registry::all() {
+        let name = crate::util::clip(&describe(&agent), 18).to_string();
+        let mut sections = vec![(
+            "Agent".into(),
+            vec![
+                Row::Grid(vec![
+                    ("Kind".into(), agent.kind.label().into()),
+                    ("State".into(), agent.state.label().into()),
+                    ("Model".into(), agent.model.clone()),
+                    ("Requests".into(), agent.requests.to_string()),
+                ]),
+                Row::Pair("Spent", format!("{} tokens", group(agent.tokens))),
+            ],
+        )];
+        // An agent that wrote events shows them; a conversation shows what was said in it.
+        if crate::registry::log_of(&agent.id).is_file() {
+            sections.extend(agent_events(&agent.id, 60));
+        } else if let Some(session) = &agent.session {
+            sections.push(("Said".into(), session_lines(session, 40)));
+        } else {
+            sections.push(("Events".into(), vec![Row::Note("Nothing recorded for this agent.".into())]));
+        }
+        views.push(View { name, periods: vec![sections] });
+    }
+    views
+}
+
 pub fn build(agent: &Agent, settings: &Settings, output: u64, permissions: &str) -> Panel {
     let stats = crate::stats::load();
     let periods = |make: &dyn Fn(Option<i64>) -> Sections| crate::stats::PERIODS.iter().map(|(_, days)| make(*days)).collect::<Vec<_>>();
     Panel::tabbed("bla", vec![
         Tab::new("Status", session_sections(agent, settings, output, permissions)),
         Tab::new("Config", config_sections(agent, settings)),
+        Tab { name: "Jobs".into(), views: agent_views(None) },
         Tab { name: "Usage".into(), views: vec![View { name: String::new(), periods: periods(&|d| usage_sections(&stats, d, agent, output)) }] },
         Tab {
             name: "Stats".into(),
@@ -400,6 +587,66 @@ pub fn build(agent: &Agent, settings: &Settings, output: u64, permissions: &str)
 mod tests {
     use super::*;
     use crate::stats::Stats;
+
+    /// Stepping into an agent has to show what it actually did, read back from the events it wrote. Without
+    /// this the agents page is a list of names, which is a directory and not a monitor.
+    #[test]
+    fn an_agents_own_view_reads_back_what_it_did() {
+        let id = format!("task-panel-{}", crate::util::random_hex(6));
+        std::fs::create_dir_all(crate::registry::agent_dir(&id)).unwrap();
+        let log = [
+            r#"{"type":"wake","model":"alias-code","prompt":"Find every caller of resolve()"}"#,
+            r#"{"type":"tool_start","name":"grep","summary":"resolve("}"#,
+            r#"{"type":"text","text":"Four callers, all in context.rs."}"#,
+            r#"{"type":"usage","input":1200,"output":80}"#,
+            "not json at all",
+        ]
+        .join("
+");
+        std::fs::write(crate::registry::log_of(&id), log).unwrap();
+
+        let sections = agent_events(&id, 60);
+        let shown: Vec<String> = sections
+            .iter()
+            .flat_map(|(_, rows)| rows.iter())
+            .filter_map(|r| match r {
+                Row::Note(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(shown.iter().any(|r| r.contains("woken on alias-code") && r.contains("Find every caller")), "{shown:?}");
+        assert!(shown.iter().any(|r| r.contains("grep")));
+        assert!(shown.iter().any(|r| r.contains("Four callers")));
+        assert!(shown.iter().any(|r| r.contains("spent 1,200 in")));
+        assert_eq!(shown.len(), 4, "the unreadable line is skipped, not shown: {shown:?}");
+
+        // An agent with no log at all says so rather than showing an empty page.
+        let empty = agent_events("task-nothing-here", 60);
+        assert!(empty.iter().flat_map(|(_, r)| r.iter()).any(|r| matches!(r, Row::Note(t) if t.contains("Nothing recorded"))));
+        let _ = std::fs::remove_dir_all(crate::registry::agent_dir(&id));
+    }
+
+    /// Only the end of a long log is worth showing, and it must be the end.
+    #[test]
+    fn a_long_log_shows_its_most_recent_part() {
+        let id = format!("task-long-{}", crate::util::random_hex(6));
+        std::fs::create_dir_all(crate::registry::agent_dir(&id)).unwrap();
+        let lines: Vec<String> = (1..=40).map(|i| format!(r#"{{"type":"text","text":"step {i}"}}"#)).collect();
+        std::fs::write(crate::registry::log_of(&id), lines.join("
+")).unwrap();
+        let shown: Vec<String> = agent_events(&id, 5)
+            .into_iter()
+            .flat_map(|(_, rows)| rows.into_iter())
+            .filter_map(|r| match r {
+                Row::Note(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shown.len(), 5);
+        assert_eq!(shown.last().map(String::as_str), Some("step 40"), "the latest is kept");
+        assert_eq!(shown.first().map(String::as_str), Some("step 36"));
+        let _ = std::fs::remove_dir_all(crate::registry::agent_dir(&id));
+    }
 
     #[test]
     fn window_options_stop_at_what_the_model_holds() {
