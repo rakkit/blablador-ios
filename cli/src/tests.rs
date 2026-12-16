@@ -121,7 +121,9 @@ fn runs_tools_until_the_answer() {
     let messages = requests[2]["messages"].as_array().unwrap();
     assert_eq!(messages.iter().map(|m| m["role"].as_str().unwrap()).collect::<Vec<_>>(), ["system", "user", "assistant", "tool", "assistant", "tool"]);
     assert!(messages[5]["content"].as_str().unwrap().contains("1\thi"));
-    assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 6);
+    // read, write, edit, bash, bash_output, bash_kill, glob, grep: reading and stopping what bash leaves
+    // running belong beside bash, so core-tools hands out all eight.
+    assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 8);
     // Everything is in the session log.
     let back = Session::open(&agent.session.id).unwrap();
     assert_eq!(back.messages.len(), 6);

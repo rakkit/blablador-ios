@@ -116,15 +116,53 @@ the settings below that are lists rather than choices, are edited by hand.
 | `autoCompactWindow` | the budget it may fill, in **tokens**, or `"auto"` to follow whichever model is in use (`"auto"`) |
 | `autoCompactRatio` | what `auto` means: this share of the model's own window, the rest being room for the system prompt, the tools and the reply (`0.85`) |
 | `onModelSwitch` | when a switch leaves the conversation too big for the new model: `"trunc"` drops the oldest messages, `"compact"` summarises them into one. Both say what they did, and the session log keeps everything either way (`"trunc"`) |
-| `maxAgents` | 8 | Agents alive at once, this conversation included. The real governor is requests a minute, which is why this is a setting: many small fast workers and a couple of strong ones draw on different models' limits. |
-| `maxAgentDepth` | 1 | How far agents may nest. 1 lets this conversation start agents; 2 would let those start their own. A tree of agents multiplies requests against one key. |
+| `maxAgents` | agents alive at once, this conversation included (8). The real governor is requests a minute, which is why this is a setting: many small fast workers and a couple of strong ones draw on different models' limits |
+| `maxAgentDepth` | how far agents may nest (1). 1 lets this conversation start agents; 2 would let those start their own. A tree of agents multiplies requests against one key |
+| `previewLines` | how many lines of something long are shown before the rest is folded away — a tool's output, an agent's answer, a message from another session (3). Raise it when you would rather see more without clicking |
 | `compactAt` | **superseded** by `autoCompactWindow`. It counted bytes and ignored the model, so the same number meant "never compact" on a small model and "compact constantly" on a large one. Still read, and converted as the bytes it was |
 | `permissions` | above |
 | `hooks` | [Hook events](plugins.md#hooks) |
 | `plugins` | `{"disabled": ["memory"], "external": [{"name": "x", "command": ["python3", "x.py"]}]}` |
 
-CLI settings and sessions live in `~/.bla` (or `BLA_HOME`): `settings.json`, `sessions/`, `skills/`, `memory/`, `plugins/`,
-`AGENTS.md` (instructions for every project), `history`, `stats.jsonl` and `tokens.json`.
+CLI settings and sessions live in `~/.bla` (or `BLA_HOME`): `settings.json`, `sessions/`, `agents/`, `jobs/`,
+`skills/`, `memory/`, `plugins/`, `AGENTS.md` (instructions for every project), `history`, `stats.jsonl` and
+`tokens.json`. See [what each holds](../../docs/architecture/storage.md#agents-mailboxes-and-jobs).
+
+## Running without internet
+
+Besides the model endpoint, bla reaches the network in four places, and each can be turned off:
+
+- `web`: `web_search` asks Blablador's SearXNG and `read_page` fetches any public address.
+- `blablador`: asks the endpoint which models it serves, then looks up each one it does not know on huggingface.co
+  and through the same SearXNG. Against your own server that would send your model names out. Turning it off also
+  drops `look_at_image`, `ocr_image`, `generate_image` and `transcribe_audio`, which need Blablador's own models.
+- `mcp`: servers of type `http` are remote, and a `stdio` server is a program that can do anything. Leave it on
+  only if every server in `mcp.json` is local.
+- the update check at the start of a chat, which is not a plugin: set `BLA_NO_UPDATE_CHECK=1` (or start with
+  `--quiet`).
+
+`proof` downloads Lean and Mathlib when you run `/proof setup`; turn it off too if it must never do that. To use a
+model server on this machine or your network:
+
+```json
+{
+  "endpoint": "http://localhost:8000/v1",
+  "model": "the-name-your-server-uses",
+  "plugins": {"disabled": ["web", "blablador", "mcp", "proof"]}
+}
+```
+
+and start with `BLABLADOR_API_KEY=anything BLA_NO_UPDATE_CHECK=1 bla`. The key is still sent with each request, so
+give any value a server that does not check keys. Plain http is accepted for `localhost`; another machine needs
+`allowInsecureHttp`.
+
+Put this in `~/.bla/settings.json`, not in a project: until you run `bla trust` a project's `plugins` are ignored.
+Agents started with the `agent` tool read the same file, so they are offline too. A separate `BLA_HOME` keeps the
+offline setup apart from your normal one.
+
+This covers what bla itself sends. A command the model runs in `bash` (`curl`, `git push`, `npm install`) is not
+bla's call, and a deny rule cannot promise to catch every spelling of one. For a test that must not reach the network,
+also cut it at the operating system: no network on the machine, a firewall, or a container started without one.
 
 ## Counting the context
 

@@ -38,7 +38,7 @@ impl Connection {
         let mut cmd = Command::new(program);
         cmd.args(args).current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped());
         cmd.stderr(if std::env::var_os("BLA_PLUGIN_DEBUG").is_some() { Stdio::inherit() } else { Stdio::null() });
-        for key in util::SECRET_ENV {
+        for key in util::SECRET_ENV.iter().chain(util::IDENTITY_ENV) {
             cmd.env_remove(key);
         }
         let mut child = cmd.spawn().map_err(|e| format!("{program}: {e}"))?;

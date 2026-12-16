@@ -50,6 +50,7 @@ plugins are enabled. `/system` is handled directly even though it is absent from
 | `/proof` | via bla | via bla | — | — | A GUI keeps the CLI session for follow-up messages. |
 | `/undo` | File change review | — | — | — | CLI restores checkpoints. Mac can undo recorded file changes. |
 | `/compact` | Automatic | — | Automatic | Automatic | Manual summarization in CLI, threshold-based in Apple and Android. |
+| `/btw` | Yes | Yes | Yes | Yes | A side question, answered from the conversation without being added to it. The CLI answers it with no tools and keeps neither the question nor the answer in the session; the apps answer it in a chat of their own. |
 | `/jobs` `/swarm` | — | — | — | — | Background shell jobs and coordinated agents belong to the CLI. `/jobs` covers both: the conversation, the agents it started and the shell jobs, with what each has spent, which models are rate limited, and a view per job showing what it did. |
 | `/cron` `/cron-run` | — | — | — | — | Optional Hermes integration. App tasks use a separate scheduler. |
 | `/tools` `/plugins` `/system` | — | — | — | — | Inspect the agent's available tools, plugins or prompt. |
@@ -65,7 +66,6 @@ platform integrations and alternate names for CLI features.
 
 | App command | Mac | Desktop | iOS | Android | Purpose |
 | --- | --- | --- | --- | --- | --- |
-| `/btw` | Yes | Yes | Yes | Yes | Ask a side question without steering the main reply. |
 | `/files` `/paste` | Yes | Yes | Yes | Yes | Attach files or clipboard content. Accepted types vary. |
 | `/photos` `/scan` | Yes | — | Yes | Yes | Photo selection and text extraction. |
 | `/camera` | Yes | — | Yes | Yes | Capture a photo. Apple filters this by camera availability. |

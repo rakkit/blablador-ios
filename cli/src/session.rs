@@ -118,9 +118,29 @@ impl Session {
     }
 
     pub fn new(cwd: &Path, model: &str) -> Session {
-        let (y, mo, d, h, mi, s) = util::utc_now();
-        let id = format!("{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}-{}", util::random_hex(6));
-        Session { path: dir().join(format!("{id}.jsonl")), id, cwd: cwd.to_path_buf(), messages: Vec::new(), file: None, model: model.into(), app_chat: None, app_title: None, usage: None, usage_at: 0 }
+        Session::named(&crate::registry::new_id(), cwd, model)
+    }
+
+    /// A conversation with an id decided elsewhere.
+    ///
+    /// An agent *is* a conversation: its history is a session, and that is why any agent can be attached to and
+    /// talked to. So an agent's id is its conversation's id, and whoever starts an agent decides that id before
+    /// the agent runs — it has to, because the record of the agent exists before its first word. The child is
+    /// handed the id and keeps the conversation under it, rather than inventing a second name for the same
+    /// thing afterwards.
+    pub fn named(id: &str, cwd: &Path, model: &str) -> Session {
+        Session {
+            path: dir().join(format!("{id}.jsonl")),
+            id: id.to_string(),
+            cwd: cwd.to_path_buf(),
+            messages: Vec::new(),
+            file: None,
+            model: model.into(),
+            app_chat: None,
+            app_title: None,
+            usage: None,
+            usage_at: 0,
+        }
     }
 
     pub fn open(id: &str) -> Result<Session, String> {

@@ -29,8 +29,21 @@ pub fn root() -> PathBuf {
     std::env::var_os("BLA_PROOF_HOME").map(PathBuf::from).unwrap_or_else(|| util::bla_home().join("proof"))
 }
 
+/// The Lean project proofs are compiled in: `lake env lean` runs with this as its working directory, so this is
+/// what decides that `import Mathlib` resolves.
+///
+/// `BLA_PROOF_BASE` points it at a Mathlib project you already have, instead of bla building a second one.
+/// Its own copy is 7.6 GB of unpacked build artifacts, and Lean has no system-wide library install — Lake is
+/// per-project, like cargo or npm — so a project has to exist somewhere; there is no reason it has to be a
+/// project bla made. When it is yours, bla only ever *reads* it: it does not create it, fill its cache, or
+/// remove it, all of which it does to one of its own.
 fn base_dir() -> PathBuf {
-    root().join("base")
+    own_base().unwrap_or_else(|| root().join("base"))
+}
+
+/// A Mathlib project of the user's own, if they named one.
+fn own_base() -> Option<PathBuf> {
+    std::env::var_os("BLA_PROOF_BASE").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty())
 }
 
 fn projects_dir() -> PathBuf {
@@ -159,12 +172,10 @@ fn plan() -> Vec<Step> {
         let packages = PY_PACKAGES.join(" ");
         let how = if which("uv").is_some() {
             format!("uv venv + uv pip install {packages}")
-        } else if which("brew").is_some() {
-            format!("brew install uv, then uv venv + uv pip install {packages}")
         } else if which("python3").is_some() || which("python").is_some() {
             format!("python3 -m venv + pip install {packages}")
         } else {
-            format!("uv's installer (astral.sh/uv/install.sh), then uv venv + uv pip install {packages}")
+            "no Python on this machine: install one, and math_python will work the next time setup runs".to_string()
         };
         steps.push(Step { what: "Python for math_python (optional)", how });
     }
@@ -254,16 +265,37 @@ fn install(cancel: &AtomicBool) -> Result<(), String> {
         }
     }
     let lake = lake().unwrap();
-    if !base_dir().join("lakefile.toml").is_file() && !base_dir().join("lakefile.lean").is_file() {
-        let _ = std::fs::remove_dir_all(base_dir());
-        let mut c = Command::new(&lake);
-        c.args(["+leanprover-community/mathlib4:lean-toolchain", "new", "base", "math"]).current_dir(root());
-        step(c, "lake new base math", cancel)?;
-    }
-    if !mathlib_ready() {
-        let mut c = Command::new(&lake);
-        c.args(["exe", "cache", "get"]).current_dir(base_dir());
-        step(c, "lake exe cache get", cancel)?;
+    // A project of the user's own is theirs: bla compiles in it and changes nothing about it. Making or
+    // emptying one is only ever done to the project bla made itself — the branch below starts by *deleting*
+    // what it finds, which must never be pointed at somebody's repository.
+    match own_base() {
+        Some(theirs) => {
+            let lakefile = theirs.join("lakefile.toml").is_file() || theirs.join("lakefile.lean").is_file();
+            if !lakefile {
+                return Err(format!("BLA_PROOF_BASE is {} and that is not a Lean project: it has no lakefile.", theirs.display()));
+            }
+            if !mathlib_ready() {
+                return Err(format!(
+                    "BLA_PROOF_BASE is {} but Mathlib is not built there. Run `lake exe cache get` in it yourself, or unset \
+                     BLA_PROOF_BASE and let /proof setup make its own.",
+                    theirs.display()
+                ));
+            }
+            log(&format!("Using the Lean project at {} as it is; nothing was installed for it.", theirs.display()));
+        }
+        None => {
+            if !base_dir().join("lakefile.toml").is_file() && !base_dir().join("lakefile.lean").is_file() {
+                let _ = std::fs::remove_dir_all(base_dir());
+                let mut c = Command::new(&lake);
+                c.args(["+leanprover-community/mathlib4:lean-toolchain", "new", "base", "math"]).current_dir(root());
+                step(c, "lake new base math", cancel)?;
+            }
+            if !mathlib_ready() {
+                let mut c = Command::new(&lake);
+                c.args(["exe", "cache", "get"]).current_dir(base_dir());
+                step(c, "lake exe cache get", cancel)?;
+            }
+        }
     }
     if !python_ready() {
         if let Err(e) = install_python(cancel) {
@@ -278,18 +310,15 @@ fn install(cancel: &AtomicBool) -> Result<(), String> {
     Ok(())
 }
 
+/// The virtual environment `math_python` runs in.
+///
+/// `uv` is used when it is already on the machine, and **not installed when it is not**. Setting up Lean used to
+/// install a Python package manager as a side effect — `brew install uv`, or piping astral's installer into a
+/// shell — which is a thing to be asked about rather than a step inside something else, and the fallback here
+/// does the same job with the Python that is already there. Only the speed differs.
 fn install_python(cancel: &AtomicBool) -> Result<(), String> {
     let venv = root().join("venv");
     let venv_s = venv.display().to_string();
-    if which("uv").is_none() && !cfg!(windows) {
-        if let Some(brew) = which("brew") {
-            let mut c = Command::new(brew);
-            c.args(["install", "uv"]).env("HOMEBREW_NO_AUTO_UPDATE", "1");
-            step(c, "brew install uv", cancel)?;
-        } else if which("python3").is_none() {
-            step(sh("curl -LsSf https://astral.sh/uv/install.sh | sh"), "uv install.sh", cancel)?;
-        }
-    }
     if let Some(uv) = which("uv") {
         let mut c = Command::new(&uv);
         c.args(["venv", "--quiet", &venv_s]);
@@ -1276,9 +1305,13 @@ impl Proof {
         }
         let yes = |b: bool| if b { "yes" } else { "no" };
         text.push_str(&format!(
-            "Lean (lake): {}\nMathlib: {}\nPython for math_python: {}{}\nmath_python sandbox: {}\nTeX for papers: {}\nProjects in {}: {}",
+            "Lean (lake): {}\nMathlib: {} (in {})\nPython for math_python: {}{}\nmath_python sandbox: {}\nTeX for papers: {}\nProjects in {}: {}",
             lake().map(|p| p.display().to_string()).unwrap_or("no".into()),
             yes(mathlib_ready()),
+            match own_base() {
+                Some(theirs) => format!("{}, yours, named by BLA_PROOF_BASE", theirs.display()),
+                None => base_dir().display().to_string(),
+            },
             yes(python_ready()),
             if python_ready() { String::new() } else { " (the system python3 is used without sympy etc.)".into() },
             yes(sandboxed()),

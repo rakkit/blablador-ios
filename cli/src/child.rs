@@ -19,6 +19,47 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// How often an agent checks that whoever started it is still there.
+const ORPHAN_CHECK: Duration = Duration::from_secs(5);
+
+/// Ends this agent when whoever started it is gone.
+///
+/// A coordinator or a chat can be killed outright — the terminal closes, SIGHUP, SIGKILL — and then nothing runs
+/// its exit path, so nothing tells its agents to stop. They are each in a process group of their own, which is
+/// what lets a stuck one be stopped along with everything it started, and is also why the terminal's hangup
+/// never reaches them: a swarm member and the `sleep 600` it had been told to run were both still going two
+/// minutes after the bla that raised them had died, spending the same key with nobody left to read the answer.
+///
+/// So the child watches rather than waiting to be told. Being reparented is the one fact that needs no
+/// cooperation from a process that may already be dead, and it cannot be missed: an orphan's parent id becomes
+/// init's and never goes back.
+#[cfg(unix)]
+pub fn exit_when_orphaned() {
+    let started_under = std::os::unix::process::parent_id();
+    // Nothing to watch: already an orphan, or init really is the parent (a service, a container's pid 1).
+    if started_under <= 1 {
+        return;
+    }
+    std::thread::spawn(move || loop {
+        std::thread::sleep(ORPHAN_CHECK);
+        if std::os::unix::process::parent_id() == started_under {
+            continue;
+        }
+        // Its own children are in groups of their own, so they have to be ended here rather than left to
+        // follow: the whole point is that nothing survives the conversation that asked for it.
+        crate::jobs::table().kill_all();
+        if let Some(me) = crate::registry::self_id() {
+            crate::registry::retire(&me);
+        }
+        std::process::exit(0);
+    });
+}
+
+/// Windows has no cheap equivalent of noticing reparenting, so an agent there is cleaned up by whoever started
+/// it, or by the sweep when that conversation is next opened.
+#[cfg(not(unix))]
+pub fn exit_when_orphaned() {}
+
 /// What a child's JSON lines add up to.
 #[derive(Debug, Default, PartialEq)]
 pub struct Outcome {
@@ -145,12 +186,24 @@ pub fn run_with(
         .current_dir(spec.cwd)
         // Its own id, so whatever it starts records it as the parent instead of inheriting ours.
         .env(crate::registry::ENV_ID, watching.lock().unwrap().id())
+        // The tree it belongs to, so its record is filed with its parent's rather than starting a tree of its
+        // own. Without this a subagent would be invisible to the conversation that started it.
+        .env(crate::registry::ENV_ROOT, crate::registry::root().unwrap_or_default())
         // A child that upgraded bla would pull the binary out from under this very session: own_exe() then
         // points at a deleted path and every later agent fails to start.
         .env("BLA_NO_UPDATE_CHECK", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Its own process group, so stopping an agent stops everything it started. Without this, killing the
+    // agent left its grandchildren alive holding the pipes open: the reader waited on an end that never came,
+    // the run never returned, and the job sat in the table as "running" with no way to force it out. That is
+    // the hang — an agent that could not be stopped, for no visible reason.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     let mut child = command.spawn().map_err(|e| format!("could not start: {e}"))?;
 
     let shared = Arc::new(Mutex::new((Outcome::default(), String::new(), None::<String>)));
@@ -199,6 +252,9 @@ pub fn run_with(
                 Err(e) => break Some(e.to_string()),
             }
             if cancel.load(Ordering::Relaxed) || start.elapsed() > spec.timeout {
+                // The group first: the agent's own children are what hold the pipes open, and leaving them
+                // alive is what made a stop fail to stop anything.
+                crate::util::kill_group(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
                 break Some(if start.elapsed() > spec.timeout {

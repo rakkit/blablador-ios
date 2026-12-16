@@ -2,6 +2,7 @@
 //! `"plugins": {"disabled": [...]}` or `--no-plugin NAME`, the provider and the core tools included.
 
 pub mod artifacts;
+pub mod aside;
 pub mod ask;
 pub mod blablador;
 pub mod checkpoints;
@@ -13,6 +14,8 @@ pub mod hooks;
 pub mod hermes;
 pub mod mcp;
 pub mod memory;
+pub mod messages;
+pub mod timer;
 pub mod openai;
 pub mod permissions;
 pub mod plan;
@@ -30,19 +33,22 @@ use std::sync::Arc;
 
 pub const BUILT_IN: &[(&str, &str)] = &[
     ("openai", "Model provider for OpenAI-compatible endpoints (Blablador)"),
-    ("core-tools", "read, write, edit, bash, glob and grep"),
+    ("core-tools", "read, write, edit, bash with bash_output and bash_kill, glob and grep"),
     ("context", "AGENTS.md and CLAUDE.md instructions, the git branch, and @file mentions"),
     ("permissions", "Allow, ask and deny rules and the default, careful, plan and yolo modes"),
     ("hooks", "Shell hooks at session start, prompt, tool calls and stop (Claude Code format)"),
     ("skills", "SKILL.md skills: listed in the prompt, loaded on demand, and written by the agent itself"),
     ("memory", "The long-term memory shared with the Blablador apps, frozen into each session's prompt"),
+    ("messages", "Reach the user's other sessions and agents: list_agents, send_message, read_messages"),
+    ("timer", "Reminders and repeating ticks that come back as a message: timer_set"),
     ("plan", "update_plan checklists and /goal: keep working until a goal is reached"),
     ("blablador", "Blablador's other models as tools: vision, OCR, image generation, transcription"),
     ("web", "web_search on Blablador's SearXNG and read_page for public pages and PDFs"),
     ("artifacts", "A place for results too long to say: artifact_write, artifact_read, artifact_list"),
+    ("aside", "/btw: a question answered from the conversation without being added to it"),
     ("ask", "ask_user: put a question to the user with a few options instead of burying it in a paragraph"),
     ("swarm", "The agent tool, and teams of named agents on one shared board: /swarm, /swarm recipes"),
-    ("processes", "Background shell jobs (dev servers, watchers, long builds): bash_background, bash_output, bash_kill; /jobs"),
+    ("processes", "/jobs, the page of everything running, and /audit"),
     ("proof", "Lean 4 theorem proving with Mathlib: /proof, lean_check, lean_search, math_python, proof_verify"),
     ("hermes", "Hermes' scheduled jobs: cron_list, cron_edit, cron_state, cron_runs; /cron"),
     ("mcp", "MCP servers from ~/.bla/mcp.json and a trusted project's .mcp.json, as tools"),
@@ -106,6 +112,12 @@ pub fn load(o: Options) -> (Vec<Arc<dyn Plugin>>, Vec<String>) {
         let (own, dirs) = skills::Skills::default_dirs(o.cwd, s.project_trusted);
         plugins.push(Arc::new(skills::Skills::new(own, dirs)));
     }
+    if on("messages") {
+        plugins.push(Arc::new(messages::Messages));
+    }
+    if on("timer") {
+        plugins.push(Arc::new(timer::Timers));
+    }
     if on("memory") {
         plugins.push(Arc::new(memory::Memory::new(crate::util::bla_home().join("memory"))));
     }
@@ -127,6 +139,9 @@ pub fn load(o: Options) -> (Vec<Arc<dyn Plugin>>, Vec<String>) {
     }
     if on("artifacts") {
         plugins.push(Arc::new(artifacts::Artifacts));
+    }
+    if on("aside") {
+        plugins.push(Arc::new(aside::Aside));
     }
     if on("swarm") {
         plugins.push(Arc::new(swarm::Swarm::new(&o.model, o.settings.max_agents, o.settings.max_agent_depth, o.cwd, s.project_trusted)));

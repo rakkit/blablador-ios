@@ -3,12 +3,12 @@
 //! Files must be read before they are changed, and must not have changed on disk since: the model then
 //! never overwrites work it hasn't seen. Writes go to a temporary file first and are renamed into place.
 
+use crate::jobs;
 use crate::plugin::{Kind, Plugin, Tool, ToolCtx, ToolOutput};
 use crate::util;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -327,7 +327,8 @@ impl Tool for Bash {
     fn parameters(&self) -> Value {
         json!({"type": "object", "properties": {
             "command": {"type": "string"},
-            "timeout": {"type": "integer", "description": "Seconds, default 120"}
+            "timeout": {"type": "integer", "description": "Seconds, default 120"},
+            "run_in_background": {"type": "boolean", "description": "Start it and carry on without waiting. It becomes a background job: it says here when it ends, bash_output reads it meanwhile by job id, bash_kill stops it, and /jobs shows it."}
         }, "required": ["command"]})
     }
     fn kind(&self, _args: &Value) -> Kind {
@@ -336,32 +337,70 @@ impl Tool for Bash {
     fn subject(&self, args: &Value) -> Option<String> {
         args["command"].as_str().map(String::from)
     }
+    /// Runs it as a background job that this turn happens to wait for.
+    ///
+    /// Every running thing belongs in one table — agents, scripts, servers — and a command the model runs is
+    /// only a job with someone waiting on it. Going through the table is what lets the screen show its output
+    /// while it runs instead of a blank wait and then everything at once, and what lets the user push it into
+    /// the background and get on with something else, with an id to come back by.
     fn run(&self, args: &Value, ctx: &ToolCtx) -> ToolOutput {
         let Some(command) = args["command"].as_str().filter(|c| !c.trim().is_empty()) else { return ToolOutput::err("Give a command.") };
         let seconds = args["timeout"].as_u64().unwrap_or(120).clamp(1, 600);
-        let (shell, flag) = util::shell();
-        let mut cmd = Command::new(shell);
-        cmd.arg(flag).arg(command).current_dir(ctx.cwd);
-        let done = match util::run(cmd, &[], Duration::from_secs(seconds), ctx.cancel) {
-            Ok(d) => d,
-            Err(e) => return ToolOutput::err(format!("could not start the shell: {e}")),
+        let name = util::clip(command.trim().lines().next().unwrap_or(command), 30).to_string();
+        let id = match crate::jobs::table().start_shell(command, Some(&name), ctx.cwd) {
+            Ok(id) => id,
+            Err(e) => return ToolOutput::err(e),
         };
-        let mut text = String::from_utf8_lossy(&done.stdout).to_string();
-        let err = String::from_utf8_lossy(&done.stderr);
-        if !err.trim().is_empty() {
-            if !text.is_empty() && !text.ends_with('\n') {
-                text.push('\n');
+        // Asked to be left running: hand back the job and carry on, without waiting at all.
+        if args["run_in_background"].as_bool().unwrap_or(false) {
+            if let Some(me) = crate::registry::self_id() {
+                crate::jobs::table().notify(id, &me);
             }
-            text.push_str(&err);
+            let pid = crate::jobs::table().pid_of(id).map(|p| format!(" (pid {p})")).unwrap_or_default();
+            return ToolOutput::ok(format!(
+                "Started job {id}{pid}. It tells you here when it ends; bash_output (id {id}) reads it meanwhile, \
+                 bash_kill stops it."
+            ));
+        }
+        crate::jobs::hold(id);
+        let started = std::time::Instant::now();
+        let outcome = loop {
+            // Let go: the job carries on, nobody waits for it, and the id is how to find it again.
+            if crate::jobs::detach_asked() {
+                crate::jobs::release();
+                crate::jobs::note_detached();
+                if let Some(me) = crate::registry::self_id() {
+                    crate::jobs::table().notify(id, &me);
+                }
+                let pid = crate::jobs::table().pid_of(id).map(|p| format!(" (pid {p})")).unwrap_or_default();
+                return ToolOutput::ok(format!(
+                    "The user moved this to the background as job {id}{pid}. It is still running and will say here when \
+                     it ends. Do not wait for it, do not poll it, and do not start anything to watch it — say what you \
+                     have and stop, so the user can type. /jobs shows it; bash_kill with id {id} stops it."
+                ));
+            }
+            match crate::jobs::table().finished(id) {
+                Some(code) => break Some(code),
+                None if ctx.cancel.load(std::sync::atomic::Ordering::Relaxed) => break None,
+                None if started.elapsed() > Duration::from_secs(seconds) => break None,
+                None => std::thread::sleep(Duration::from_millis(60)),
+            }
+        };
+        crate::jobs::release();
+        let timed_out = outcome.is_none() && started.elapsed() > Duration::from_secs(seconds);
+        let text = crate::jobs::table().peek(id, BASH_LINES).unwrap_or_default();
+        if outcome.is_none() {
+            let _ = crate::jobs::table().kill(id);
         }
         let (mut out, cut) = util::truncate_tail(text.trim_end(), BASH_LINES, BASH_BYTES);
         if cut {
             out = format!("[Earlier output cut; showing the end.]\n{out}");
         }
-        match done.code {
-            Some(0) => ToolOutput::ok(if out.is_empty() { "(no output)".into() } else { out }),
-            Some(code) => ToolOutput::err(format!("{out}\n[exit code {code}]").trim_start().to_string()),
-            None if done.timed_out => ToolOutput::err(format!("{out}\n[stopped after {seconds} s]").trim_start().to_string()),
+        match outcome {
+            Some(Some(0)) => ToolOutput::ok(if out.is_empty() { "(no output)".into() } else { out }),
+            Some(Some(code)) => ToolOutput::err(format!("{out}\n[exit code {code}]").trim_start().to_string()),
+            Some(None) => ToolOutput::err(format!("{out}\n[stopped]").trim_start().to_string()),
+            None if timed_out => ToolOutput::err(format!("{out}\n[stopped after {seconds} s]").trim_start().to_string()),
             None => ToolOutput::err(format!("{out}\n[stopped by the user]").trim_start().to_string()),
         }
     }
@@ -382,7 +421,7 @@ impl Plugin for CoreTools {
         "core-tools"
     }
     fn description(&self) -> &str {
-        "read, write, edit, bash, glob and grep"
+        "read, write, edit, bash (with bash_output and bash_kill for what it leaves running), glob and grep"
     }
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
         vec![
@@ -390,9 +429,72 @@ impl Plugin for CoreTools {
             Arc::new(Write { seen: self.seen.clone() }),
             Arc::new(Edit { seen: self.seen.clone() }),
             Arc::new(Bash),
+            Arc::new(Output),
+            Arc::new(Kill),
             Arc::new(super::search::Glob),
             Arc::new(super::search::Grep),
         ]
+    }
+}
+
+/// A background job's id, however the model spelled it.
+fn id_arg(args: &Value) -> Option<usize> {
+    args["id"].as_u64().map(|i| i as usize).or_else(|| args["id"].as_str().and_then(|s| s.trim().parse().ok()))
+}
+
+/// Reads a background job. Here beside `bash` rather than in its own plugin: starting a command and seeing
+/// what it wrote are one facility, and splitting them let an agent have the first without the second.
+struct Output;
+struct Kill;
+
+
+impl Tool for Output {
+    fn name(&self) -> &str {
+        "bash_output"
+    }
+    fn description(&self) -> &str {
+        "Read a background job's output: by default only what is new since the last read; with since_last false, the last 200 KB. Also says whether it is still running."
+    }
+    fn parameters(&self) -> Value {
+        json!({"type": "object", "properties": {
+            "id": {"type": "integer"},
+            "since_last": {"type": "boolean"}
+        }, "required": ["id"]})
+    }
+    fn kind(&self, _args: &Value) -> Kind {
+        Kind::Read
+    }
+    fn run(&self, args: &Value, _ctx: &ToolCtx) -> ToolOutput {
+        let Some(id) = id_arg(args) else { return ToolOutput::err("Give the job's id.") };
+        match jobs::table().output(id, args["since_last"].as_bool().unwrap_or(true)) {
+            Ok(t) => ToolOutput::ok(t),
+            Err(e) => ToolOutput::err(e),
+        }
+    }
+}
+
+impl Tool for Kill {
+    fn name(&self) -> &str {
+        "bash_kill"
+    }
+    fn description(&self) -> &str {
+        "Stop a background job and everything it started."
+    }
+    fn parameters(&self) -> Value {
+        json!({"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]})
+    }
+    fn kind(&self, _args: &Value) -> Kind {
+        Kind::Exec
+    }
+    fn subject(&self, args: &Value) -> Option<String> {
+        id_arg(args).map(|id| format!("kill job {id}"))
+    }
+    fn run(&self, args: &Value, _ctx: &ToolCtx) -> ToolOutput {
+        let Some(id) = id_arg(args) else { return ToolOutput::err("Give the job's id.") };
+        match jobs::table().kill(id) {
+            Ok(t) => ToolOutput::ok(t),
+            Err(e) => ToolOutput::err(e),
+        }
     }
 }
 

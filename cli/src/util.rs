@@ -12,6 +12,22 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// removes them again where it runs, so its own agent still reaches the bot.
 pub const SECRET_ENV: &[&str] = &["BLABLADOR_API_KEY", "BLA_TELEGRAM_TOKEN", "BLA_TELEGRAM_NEW_TOKEN"];
 
+/// Who this process *is*, which nothing it starts may inherit by accident.
+///
+/// An agent is handed its identity in the environment, and identity decides which conversation a bla process
+/// writes into. Left in place for a shell command, `bla` run from a tool call adopts the parent's session and
+/// appends to its transcript — and a compaction inside that nested run rewrites the parent's history. A
+/// spawner that means to pass identity on sets it explicitly on the child's own command (see `child.rs`); it
+/// must never arrive by inheritance.
+pub const IDENTITY_ENV: &[&str] = &["BLA_AGENT", "BLA_ROOT", "BLA_SWARM_BOARD"];
+
+/// Takes the key and this process's identity off a command that is not one of our own agents.
+pub fn strip_identity(command: &mut std::process::Command) {
+    for name in SECRET_ENV.iter().chain(IDENTITY_ENV) {
+        command.env_remove(name);
+    }
+}
+
 pub fn home() -> PathBuf {
     directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()).unwrap_or_else(|| PathBuf::from("."))
 }
@@ -244,7 +260,7 @@ pub struct Finished {
 /// Runs a program with `input` on stdin, without the API key in its environment, until it ends,
 /// `timeout` passes or `cancel` is set.
 pub fn run(mut command: Command, input: &[u8], timeout: Duration, cancel: &AtomicBool) -> std::io::Result<Finished> {
-    for name in SECRET_ENV {
+    for name in SECRET_ENV.iter().chain(IDENTITY_ENV) {
         command.env_remove(name);
     }
     // No pager and no password prompt: either would open /dev/tty and draw over bla's screen, then wait for a key
@@ -390,7 +406,7 @@ pub fn open_url(url: &str) -> bool {
     let mut command = Command::new(program);
     command.args(args).arg(url);
     // The browser has no use for the key, and it must not leak into a page's process.
-    for name in SECRET_ENV {
+    for name in SECRET_ENV.iter().chain(IDENTITY_ENV) {
         command.env_remove(name);
     }
     command

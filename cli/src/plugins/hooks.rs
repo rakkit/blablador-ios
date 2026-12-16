@@ -89,6 +89,19 @@ impl Hooks {
         self.fire(event, tool, &session.id, session.cwd, input)
     }
 
+    /// Whether an event about the conversation itself should fire in this process.
+    ///
+    /// Inside an agent, no. Hooks used to be switched off in agents altogether, and that was both too much and
+    /// too little. Too little, because a `PreToolUse` hook is the user's guard — one that refuses `rm -rf`
+    /// protected the chat and not the agents it started, so asking an agent to do a thing walked straight past
+    /// it. Too much, because the reason for switching them off was only ever the session-level ones: a project
+    /// whose `SessionStart` builds an index would have built it once per worker, eight times over for a swarm
+    /// of eight. So the split is by event, not by process: what happens to a tool happens in every agent, and
+    /// what happens to a conversation happens only in the conversation the user is having.
+    fn about_the_conversation(&self) -> bool {
+        crate::registry::self_id().is_none() || std::env::var_os(crate::profile::ENV_PROFILE).is_none()
+    }
+
     /// Runs the hooks for an event. Split from `run` so an event announced by another plugin, which has no
     /// Session to hand, still reaches the same hooks with the same payload.
     fn fire(&self, event: &str, tool: Option<&str>, session_id: &str, cwd: &std::path::Path, mut input: Value) -> Outcome {
@@ -159,7 +172,18 @@ impl Hooks {
 /// listener, because there is one set of hooks.
 pub fn listen_for_events(hooks: std::sync::Arc<Hooks>) {
     crate::events::listen(Box::new(move |event, payload| {
-        let Some((id, cwd)) = hooks.current.lock().unwrap().clone() else { return crate::events::Outcome::default() };
+        // An event can be announced before the session has started — the sweep that writes off what an earlier
+        // run left behind happens as the registry is first read, which is before any plugin has been told there
+        // is a conversation. Dropping those was silent and cost the one event that exists for exactly that
+        // moment: `SubagentRetire`, whose whole purpose is tidying up after a run nobody was watching. So when
+        // there is no session to name yet, the process says what it knows about itself instead.
+        let (id, cwd) = match hooks.current.lock().unwrap().clone() {
+            Some(known) => known,
+            None => (
+                crate::registry::self_id().unwrap_or_default(),
+                std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+            ),
+        };
         let outcome = hooks.fire(event, None, &id, &cwd, payload.clone());
         crate::events::Outcome {
             blocked: outcome.blocked,
@@ -173,10 +197,14 @@ impl Plugin for Hooks {
         "hooks"
     }
     fn description(&self) -> &str {
-        "Shell hooks at session start, prompt, tool calls and stop (Claude Code format)"
+        "Your shell hooks at session start, prompt, tool calls and stop (Claude Code format); the tool ones run inside agents too"
     }
     fn session_start(&self, session: &Session) {
+        // Recorded either way: an event another plugin announces still needs somewhere to fire from.
         *self.current.lock().unwrap() = Some((session.id.to_string(), session.cwd.to_path_buf()));
+        if !self.about_the_conversation() {
+            return;
+        }
         let outcome = self.run("SessionStart", None, session, json!({"source": self.source}));
         *self.start_context.lock().unwrap() = outcome.context;
     }
@@ -188,6 +216,10 @@ impl Plugin for Hooks {
     }
     fn user_prompt(&self, session: &Session, text: &mut String) -> Result<(), String> {
         *self.stop_active.lock().unwrap() = false;
+        // An agent's "prompt" is the brief its parent wrote, not something the user typed.
+        if !self.about_the_conversation() {
+            return Ok(());
+        }
         let outcome = self.run("UserPromptSubmit", None, session, json!({"prompt": text}));
         if let Some(reason) = outcome.blocked {
             return Err(format!("A hook refused the message: {reason}"));
@@ -214,6 +246,11 @@ impl Plugin for Hooks {
         }
     }
     fn turn_end(&self, session: &Session, messages: &[Message]) -> Option<String> {
+        // A Stop hook is about the conversation being finished with. An agent's turn ending is its parent's
+        // business, and `SubagentStop` is the event for it.
+        if !self.about_the_conversation() {
+            return None;
+        }
         let active = *self.stop_active.lock().unwrap();
         let last = messages.last().map(|m| m.content.clone()).unwrap_or_default();
         let outcome = self.run("Stop", None, session, json!({"stop_hook_active": active, "last_assistant_message": last}));
@@ -222,7 +259,9 @@ impl Plugin for Hooks {
         Some(format!("A stop hook says the task isn't finished: {reason}"))
     }
     fn session_end(&self, session: &Session) {
-        let _ = self.run("SessionEnd", None, session, json!({"reason": "exit"}));
+        if self.about_the_conversation() {
+            let _ = self.run("SessionEnd", None, session, json!({"reason": "exit"}));
+        }
     }
 }
 

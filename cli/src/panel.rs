@@ -67,13 +67,43 @@ pub fn context_sections(agent: &Agent, settings: &Settings) -> Sections {
     ])]
 }
 
+/// The registry id this conversation answers to, if it has a record: what `/jobs` lists and `send_message`
+/// addresses. This process's own id first, since that is the mailbox it reads; otherwise the record that points
+/// at this session. Both are only trusted when the index actually holds them.
+fn agent_id_for(session_id: &str, me: Option<String>) -> Option<String> {
+    let me = me.filter(|me| crate::registry::all().iter().any(|a| &a.id == me));
+    me.or_else(|| crate::registry::for_session(session_id).map(|a| a.id))
+}
+
+/// The rows that say which conversation this is. A conversation had two identifiers shown as "Name" and "ID",
+/// with the first falling back to the second, so an unnamed session read the same twice and neither said what it
+/// was for. Each value is the bare identifier, alone on its row, so it can be copied. Where the registry gives a
+/// conversation the id of its session (every new one) there is one id and one row, which says what else it
+/// answers to; a conversation recorded earlier has a different agent id, and gets a row of its own, labelled.
+fn identity_rows(session_id: &str, title: &str, agent_id: Option<&str>) -> Vec<Row> {
+    // `Session::title` falls back to the id when nothing has named the conversation yet; showing it again under
+    // "Name" says nothing and looks like two copies of one value.
+    let name = if title.trim().is_empty() || title == session_id { "none yet · /rename NAME gives it one".to_string() } else { title.to_string() };
+    let mut rows = vec![Row::Pair("Name", name), Row::Pair("Session ID", session_id.to_string())];
+    match agent_id {
+        // Nothing to add: one conversation, one id. Saying so in a sentence under it only suggests there is
+        // something else to know.
+        Some(id) if id == session_id => {}
+        Some(id) => {
+            rows.push(Row::Pair("Agent ID", id.to_string()));
+            rows.push(Row::Note("Session ID: /resume ID, bla -r ID. Agent ID: send_message, /jobs.".into()));
+        }
+        None => {}
+    }
+    rows
+}
+
 fn session_sections(agent: &Agent, settings: &Settings, output: u64, permissions: &str) -> Sections {
     let project = crate::config::project_root(&agent.session.cwd);
     let branch = crate::plugins::context::git_branch(&agent.session.cwd).map(|b| format!(" · ⎇ {b}")).unwrap_or_default();
     let project_name = project.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let rows = vec![
-        Row::Pair("Name", agent.session.title()),
-        Row::Pair("ID", agent.session.id.clone()),
+    let mut rows = identity_rows(&agent.session.id, &agent.session.title(), agent_id_for(&agent.session.id, crate::registry::self_id()).as_deref());
+    rows.extend([
         Row::Pair("Project", format!("{project_name}{branch}")),
         Row::Pair("Folder", crate::util::display_path(&crate::util::home(), &agent.session.cwd)),
         Row::Pair("Model", match (agent.effort.as_deref(), agent.provider.ignores_effort(&agent.model)) {
@@ -83,7 +113,7 @@ fn session_sections(agent: &Agent, settings: &Settings, output: u64, permissions
         }),
         Row::Pair("Permissions", permissions.to_string()),
         Row::Pair("Messages", format!("{} · {} output tokens this session", agent.session.messages.len(), group(output))),
-    ];
+    ]);
     let mut out = vec![("Session".into(), rows)];
     // Status shows the context in full rather than a teaser with its own tab: there is one answer to
     // "how full is it", and two places showing it is two places to disagree.
@@ -230,6 +260,48 @@ fn steps_options(choices: &[u64]) -> Vec<(String, Value)> {
     choices.iter().map(|n| (n.to_string(), json!(n))).collect()
 }
 
+/// How many models a list on a page names before folding the rest into one line.
+const NAMED: usize = 4;
+
+/// A list as rows under one label: `Row::Pair` is one line and loses whatever does not fit at the end, so
+/// several models joined into one value kept the first model's name and dropped every figure after it. Blablador's
+/// own model names are long enough to fill a line alone ("01 - GPT-OSS-120b - an open model released by …").
+/// One row each, with the figure first so that what gets cut is the name, and the label only on the first.
+fn listed(label: &'static str, lines: Vec<String>) -> Vec<Row> {
+    lines.into_iter().enumerate().map(|(i, line)| Row::Pair(if i == 0 { label } else { "" }, line)).collect()
+}
+
+/// "3 other models", for the line that stands in for everything past the first few.
+fn others(n: usize) -> String {
+    format!("{n} other model{}", if n == 1 { "" } else { "s" })
+}
+
+/// What each model took of the period, busiest first, as a percentage that leads its line.
+fn share_rows(by_model: &[crate::stats::ModelTotals]) -> Vec<Row> {
+    let all: u64 = by_model.iter().map(|m| m.input + m.output).sum();
+    let percent = |tokens: u64| format!("{:.0}%", if all == 0 { 0.0 } else { tokens as f64 / all as f64 * 100.0 });
+    let mut lines: Vec<String> = by_model.iter().take(NAMED).map(|m| format!("{:>4}  {}", percent(m.input + m.output), m.model)).collect();
+    if by_model.len() > NAMED {
+        let rest: u64 = by_model[NAMED..].iter().map(|m| m.input + m.output).sum();
+        lines.push(format!("{:>4}  {}", percent(rest), others(by_model.len() - NAMED)));
+    }
+    listed("Share", lines)
+}
+
+/// What bla sent in the last minute, per model, busiest first. This is the window Blablador itself counts
+/// in, so the count has to survive a long name.
+fn rate_rows(recent: &[(String, usize)]) -> Vec<Row> {
+    if recent.is_empty() {
+        return vec![Row::Pair("Last minute", "nothing in the last minute".into())];
+    }
+    let mut lines: Vec<String> = recent.iter().take(NAMED).map(|(m, n)| format!("{n:>3} req  {m}")).collect();
+    if recent.len() > NAMED {
+        let rest: usize = recent[NAMED..].iter().map(|(_, n)| n).sum();
+        lines.push(format!("{rest:>3} req  {}", others(recent.len() - NAMED)));
+    }
+    listed("Last minute", lines)
+}
+
 /// The Usage page: what bla itself has spent, and the limits it has actually run into.
 ///
 /// Blablador counts **requests a minute, per key and per exact model name**, and sends no quota headers,
@@ -248,16 +320,9 @@ fn limit_rows(stats: &crate::stats::Stats, days: Option<i64>, now: i64) -> Vec<R
         }
     }
     recent.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
-    let rate = if recent.is_empty() {
-        "nothing in the last minute".to_string()
-    } else {
-        recent.iter().map(|(m, n)| format!("{m} {n}")).collect::<Vec<_>>().join(" · ")
-    };
     let limited: Vec<&crate::stats::ModelTotals> = by_model.iter().filter(|m| m.limited > 0).collect();
-    let mut limits = vec![
-        Row::Pair("Last minute", rate),
-        Row::Pair("Models used", if by_model.is_empty() { "none yet".into() } else { format!("{} · {} refused us", by_model.len(), limited.len()) }),
-    ];
+    let mut limits = rate_rows(&recent);
+    limits.push(Row::Pair("Models used", if by_model.is_empty() { "none yet".into() } else { format!("{} · {} refused us", by_model.len(), limited.len()) }));
     for m in &limited {
         // The most recent refusal is the one worth showing: it says whether the wait is over.
         let last = stats.limits_in(days).into_iter().filter(|l| l.model == m.model).max_by_key(|l| l.at);
@@ -292,20 +357,11 @@ fn usage_sections(stats: &crate::stats::Stats, days: Option<i64>, agent: &Agent,
 
     // The period, so the page is not only about the last sixty seconds.
     let (requests, input, out) = stats.totals(days);
-    let all: u64 = by_model.iter().map(|m| m.input + m.output).sum();
     let mut period = vec![
         Row::Pair("Requests", group(requests)),
         Row::Pair("Tokens", format!("{} in · {} out", short(input), short(out))),
     ];
-    if !by_model.is_empty() {
-        let share = by_model
-            .iter()
-            .take(4)
-            .map(|m| format!("{} {:.0}%", m.model, if all == 0 { 0.0 } else { (m.input + m.output) as f64 / all as f64 * 100.0 }))
-            .collect::<Vec<_>>()
-            .join(" · ");
-        period.push(Row::Pair("Share", share));
-    }
+    period.extend(share_rows(&by_model));
     vec![("Rate limits".into(), limits), ("This session".into(), session), ("This period".into(), period)]
 }
 
@@ -366,9 +422,11 @@ fn models_sections(stats: &crate::stats::Stats, days: Option<i64>) -> Sections {
         .map(|m| {
             let share = if all == 0 { 0.0 } else { (m.input + m.output) as f64 / all as f64 * 100.0 };
             let limited = if m.limited > 0 { format!(" · {} limited", m.limited) } else { String::new() };
+            // The share leads the value, not the name: a name is cut at the end when it is long, and the
+            // share is not something to lose with it.
             (
-                format!("{} ({:.0}%)", m.model, share),
-                format!("in {} · out {} · {} req · {} elsewhere{limited}", short(m.input), short(m.output), group(m.requests), crate::price::money(crate::price::usd(m.input, m.output))),
+                m.model.clone(),
+                format!("{share:.0}% · in {} · out {} · {} req · {} elsewhere{limited}", short(m.input), short(m.output), group(m.requests), crate::price::money(crate::price::usd(m.input, m.output))),
             )
         })
         .collect();
@@ -382,46 +440,82 @@ fn models_sections(stats: &crate::stats::Stats, days: Option<i64>) -> Sections {
 /// Every agent this bla knows about, as a tree, with what each is spending. Until there was one record for all
 /// of them, a fan-out run left no trace at all and a swarm could only be watched one swarm at a time.
 pub fn agent_sections(jobs: Option<&str>) -> Sections {
-    let agents = crate::registry::all();
+    // This conversation and what it started. Another session's agents belong to that session.
+    //
+    // This conversation is not one of its own agents: you are reading this inside it. It was once counted in
+    // the totals, on the grounds that what it spends is spent — but then a page with nothing running at all
+    // said "Running: 1", and the only honest answer to "what is running?" was "you are". The tallies are
+    // about the agents, so the conversation is taken out of them first.
+    let me = crate::registry::self_id();
+    let agents: Vec<crate::registry::Agent> = crate::registry::mine().into_iter().filter(|a| Some(&a.id) != me.as_ref()).collect();
     let mut out: Sections = Vec::new();
 
-    let live = agents.iter().filter(|a| a.state.live()).count();
+    let live = agents.iter().filter(|a| a.live()).count();
     let requests: u64 = agents.iter().map(|a| a.requests).sum();
     let tokens: u64 = agents.iter().map(|a| a.tokens).sum();
     out.push((
         "Now".into(),
         vec![Row::Grid(vec![
             ("Running".into(), live.to_string()),
-            ("Known".into(), agents.len().to_string()),
+            ("Started".into(), agents.len().to_string()),
             ("Requests".into(), group(requests)),
             ("Tokens".into(), group(tokens)),
         ])],
     ));
 
     // Rate limits are the thing that actually stops a swarm, and the only word the endpoint gives is a refusal.
+    // A hold lasts seconds, so a page that showed only live ones was blank almost always and told you nothing
+    // about whether you have been hitting the limit at all. Recent refusals answer that.
     let waiting = crate::pace::waiting();
-    let limits = if waiting.is_empty() {
-        vec![Row::Note("No model is rate limited right now.".into())]
-    } else {
-        waiting
-            .iter()
-            .map(|(model, left)| Row::Pair("Held", format!("{model} · {}s left", left.as_secs())))
-            .collect()
-    };
-    out.push(("Rate limits".into(), limits));
+    let mut limits: Vec<Row> = waiting
+        .iter()
+        .map(|(model, left)| Row::Pair("Held now", format!("{model} · {}s left", left.as_secs())))
+        .collect();
+    let recent = crate::stats::load();
+    let mut lately: Vec<&crate::stats::Limit> = recent.limits_in(Some(1));
+    lately.sort_by_key(|l| std::cmp::Reverse(l.at));
+    let held: Vec<&str> = waiting.iter().map(|(m, _)| m.as_str()).collect();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    for limit in lately.iter().take(4) {
+        if held.contains(&limit.model.as_str()) {
+            continue;
+        }
+        let asked = limit.retry.map(|s| format!(", asked for {s}s")).unwrap_or_default();
+        limits.push(Row::Pair("Refused", format!("{} · {} ago{asked}", limit.model, spell_span((now - limit.at).max(0)))));
+    }
+    if limits.is_empty() {
+        limits.push(Row::Note("No model has refused a request today.".into()));
+    }
+    out.push((format!("Rate limits · {} today", lately.len()), limits));
 
-    // An agent is one kind of thing running in the background; a script started with bash_background is another,
-    // and someone looking for "what is running" wants both in one place.
+    // Commands only. An agent is a job too — it is in the same table, with the same id — but it is listed
+    // below under Agents, where its state, its model and what it spent can be said properly. Listing it in
+    // both places counted one agent twice and made a conversation look busier than it was.
     if let Some(text) = jobs {
-        let rows: Vec<Row> = match text.trim() {
-            "" | "No background jobs." => vec![Row::Note("No background jobs.".into())],
-            listed => listed.lines().map(|l| Row::Note(l.trim().to_string())).collect(),
+        let commands: Vec<&str> = text
+            .lines()
+            .filter(|l| l.split("  ").nth(2).map(str::trim) != Some(crate::jobs::Sort::Agent.label()))
+            .collect();
+        // Which job, what it is called, how it is. Not the command itself: this is a list to find something
+        // in, and a hundred lines of shell in it is not a title, it is the page.
+        let rows: Vec<Row> = match commands.as_slice() {
+            [] | ["No background jobs."] => vec![Row::Note("No background commands.".into())],
+            listed => listed
+                .iter()
+                .map(|line| {
+                    let fields: Vec<&str> = line.split("  ").map(str::trim).filter(|f| !f.is_empty()).collect();
+                    match (fields.first(), fields.get(1), fields.get(3)) {
+                        (Some(id), Some(name), Some(status)) => Row::Note(format!("{id}  {}  ·  {status}", crate::util::clip(name, 40))),
+                        _ => Row::Note(crate::util::clip(line.trim(), 100).to_string()),
+                    }
+                })
+                .collect(),
         };
-        out.push(("Jobs".into(), rows));
+        out.push(("Commands".into(), rows));
     }
 
     if agents.is_empty() {
-        out.push(("Agents".into(), vec![Row::Note("Nothing has run yet.".into())]));
+        out.push(("Agents".into(), vec![Row::Note("This conversation has not started any agents.".into())]));
         return out;
     }
 
@@ -497,6 +591,11 @@ pub fn agent_events(id: &str, most: usize) -> Sections {
 /// What to call an agent. Its own name where it has one; otherwise what kind it is and enough of its id to tell
 /// two apart, because a list of four rows all reading "session" names nothing.
 fn describe(agent: &crate::registry::Agent) -> String {
+    // The conversation you are reading this in. Calling it by its id, among the agents it started, reads as
+    // though it were one of them.
+    if crate::registry::self_id().as_deref() == Some(agent.id.as_str()) {
+        return if agent.name.trim().is_empty() { "main".into() } else { format!("main · {}", agent.name) };
+    }
     if !agent.name.trim().is_empty() {
         return agent.name.clone();
     }
@@ -536,34 +635,169 @@ fn session_lines(session: &str, most: usize) -> Vec<Row> {
 /// The Agents tab: everything at once, then one view per agent, so you can step into the one you care about with
 /// ← and → instead of only reading a list of names. Every agent gets one — a view that exists for some of them
 /// and not others is worse than none, because the arrows then do nothing and nothing says why.
-pub fn agent_views(jobs: Option<&str>) -> Vec<View> {
-    let mut views = vec![View { name: "All".into(), periods: vec![agent_sections(jobs)] }];
-    for agent in crate::registry::all() {
-        let name = crate::util::clip(&describe(&agent), 18).to_string();
-        let mut sections = vec![(
-            "Agent".into(),
-            vec![
-                Row::Grid(vec![
-                    ("Kind".into(), agent.kind.label().into()),
-                    ("State".into(), agent.state.label().into()),
-                    ("Model".into(), agent.model.clone()),
-                    ("Requests".into(), agent.requests.to_string()),
-                ]),
-                Row::Pair("Spent", format!("{} tokens", group(agent.tokens))),
+/// The three pages `/jobs` is made of: everything at a glance, the commands, and the agents.
+///
+/// Each is one page with a list down it, not a row of pages across the top. A row works for a handful of
+/// fixed things and breaks the moment there can be hundreds — it runs off the screen and what is past the
+/// edge cannot be reached. A column always works: the arrows move down it, the one you are on shows its
+/// detail, `k` stops it, and Enter goes to it.
+pub fn job_tabs(jobs: Option<&str>, output: &dyn Fn(usize) -> Option<String>) -> Vec<crate::picker::Tab> {
+    vec![
+        crate::picker::Tab::new("All", agent_sections(jobs)),
+        // Running first and finished under it: what is still going is what you came to look at, and what has
+        // ended is history you may still want to read. Mixed together, the one you want is wherever it
+        // happens to fall.
+        crate::picker::Tab::new(
+            "Commands",
+            vec![("Running".into(), command_entries(jobs, output, true)), ("Finished".into(), command_entries(jobs, output, false))],
+        ),
+        // The same shape as the commands: what is working first, what is idle or finished under it. Retired
+        // ones are a page of their own rather than a third section, so they are one key away instead of under
+        // everything you came to look at: they cannot be reached or woken, and the only reason to open them is
+        // to read what one did before it ended.
+        crate::picker::Tab {
+            name: "Agents".into(),
+            views: vec![
+                crate::picker::View {
+                    name: "Current".into(),
+                    periods: vec![vec![
+                        ("Working".into(), agent_entries(Shown::Working)),
+                        ("Idle".into(), agent_entries(Shown::Idle)),
+                    ]],
+                    opens: None,
+                    kills: None,
+                },
+                crate::picker::View { name: "Retired".into(), periods: vec![vec![(String::new(), agent_entries(Shown::Retired))]], opens: None, kills: None },
             ],
-        )];
-        // An agent that wrote events shows them; a conversation shows what was said in it.
-        if crate::registry::log_of(&agent.id).is_file() {
-            sections.extend(agent_events(&agent.id, 60));
-        } else if let Some(session) = &agent.session {
-            sections.push(("Said".into(), session_lines(session, 40)));
-        } else {
-            sections.push(("Events".into(), vec![Row::Note("Nothing recorded for this agent.".into())]));
-        }
-        views.push(View { name, periods: vec![sections] });
-    }
-    views
+        },
+    ]
 }
+
+/// Which agents a page is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    /// Running, and it has said something recently enough to believe.
+    Working,
+    /// Stopped, but it keeps a conversation and an owner, so writing to it starts it again.
+    Idle,
+    /// Over for good. Listed for its record alone.
+    Retired,
+}
+
+/// How much of a long command is shown before the rest is folded away, and how much of its output.
+const COMMAND_LINES: usize = 6;
+const OUTPUT_LINES: usize = 20;
+
+/// One entry per background command, newest last, with what it is and what it has written.
+fn command_entries(jobs: Option<&str>, output: &dyn Fn(usize) -> Option<String>, running: bool) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for line in jobs.unwrap_or_default().lines() {
+        let fields: Vec<&str> = line.split("  ").map(str::trim).filter(|f| !f.is_empty()).collect();
+        let Some(id) = fields.first().and_then(|n| n.parse::<usize>().ok()) else { continue };
+        let name = fields.get(1).copied().unwrap_or("job");
+        let sort = fields.get(2).copied().unwrap_or_default();
+        if sort == crate::jobs::Sort::Agent.label() {
+            continue;
+        }
+        let status = fields.get(3).copied().unwrap_or_default();
+        if (status.starts_with("running") || status == "stopping") != running {
+            continue;
+        }
+        let what = fields.get(4).copied().unwrap_or_default().trim_matches(['(', ')']);
+        // Two parts, said so: what was run, and what it wrote. A command can be a hundred lines of shell —
+        // putting it in the heading makes the heading unreadable and tells you nothing at a glance, and
+        // running it into the output leaves you unable to tell which is which.
+        let mut detail = vec!["Command".to_string()];
+        detail.extend(what.lines().take(COMMAND_LINES).map(|l| format!("  {}", crate::util::clip(l, 200))));
+        if what.lines().count() > COMMAND_LINES {
+            detail.push(format!("  … {} more lines", what.lines().count() - COMMAND_LINES));
+        }
+        detail.push(String::new());
+        detail.push("Output".to_string());
+        match output(id) {
+            Some(text) if !text.trim().is_empty() => {
+                let lines: Vec<&str> = text.lines().collect();
+                detail.extend(lines[lines.len().saturating_sub(OUTPUT_LINES)..].iter().map(|l| format!("  {}", crate::util::clip(l, 200))));
+            }
+            _ => detail.push("  Nothing written yet.".into()),
+        }
+        // The heading says which job and how it is, and nothing else: it has one line to be read in.
+        rows.push(Row::Entry { id: format!("job:{id}"), label: format!("{id}  {}  ·  {status}", crate::util::clip(name, 40)), detail });
+    }
+    if rows.is_empty() {
+        rows.push(Row::Note(
+            if running { "Nothing running. bash with run_in_background starts one." } else { "Nothing has finished yet." }.into(),
+        ));
+    }
+    rows
+}
+
+/// One entry per agent, newest first, with what it is and the last of what it said.
+fn agent_entries(shown: Shown) -> Vec<Row> {
+    let me = crate::registry::self_id();
+    let all = crate::registry::mine();
+    let mut agents: Vec<crate::registry::Agent> = all
+        .iter()
+        .filter(|a| Some(&a.id) != me.as_ref())
+        .filter(|a| match shown {
+            Shown::Working => a.live(),
+            Shown::Idle => !a.live() && a.wakeable(),
+            Shown::Retired => a.state == crate::registry::State::Retired,
+        })
+        .cloned()
+        .collect();
+    agents.reverse();
+    if agents.is_empty() {
+        return vec![Row::Note(
+            match shown {
+                Shown::Working => "Nothing is working for this conversation.",
+                Shown::Idle => "No agents are waiting to be asked again.",
+                Shown::Retired => "Nothing has been retired here.",
+            }
+            .into(),
+        )];
+    }
+    agents
+        .into_iter()
+        .map(|agent| {
+            // Depth only once there is a tree to be lost in: everything this conversation starts itself is 1.
+            let deep = match crate::registry::depth_of(&agent.id, &all) {
+                n if n > 1 => format!(" · depth {n}"),
+                _ => String::new(),
+            };
+            let mut detail = vec![
+                format!("{} · {} · {} req · {} tokens{deep}", agent.kind.label(), agent.model, agent.requests, group(agent.tokens)),
+                match agent.fullness() {
+                    Some((used, window)) => format!("Context {}", crate::plugins::messages::said_fullness(used, window)),
+                    None => "Context: it has not sent a request yet".to_string(),
+                },
+                agent.id.clone(),
+            ];
+            // What it actually did, which is the reason to look at it at all.
+            let said = if crate::registry::log_of(&agent.id).is_file() {
+                agent_events(&agent.id, 12)
+            } else if let Some(session) = &agent.session {
+                vec![("Said".into(), session_lines(session, 12))]
+            } else {
+                Vec::new()
+            };
+            for (_, rows) in said {
+                for row in rows {
+                    if let Row::Note(text) = row {
+                        detail.push(text);
+                    }
+                }
+            }
+            Row::Entry {
+                id: format!("agent:{}", agent.id),
+                label: format!("{}  ·  {}", crate::util::clip(&describe(&agent), 40), agent.state.label()),
+                detail,
+            }
+        })
+        .collect()
+}
+
+
 
 pub fn build(agent: &Agent, settings: &Settings, output: u64, permissions: &str) -> Panel {
     let stats = crate::stats::load();
@@ -571,13 +805,12 @@ pub fn build(agent: &Agent, settings: &Settings, output: u64, permissions: &str)
     Panel::tabbed("bla", vec![
         Tab::new("Status", session_sections(agent, settings, output, permissions)),
         Tab::new("Config", config_sections(agent, settings)),
-        Tab { name: "Jobs".into(), views: agent_views(None) },
-        Tab { name: "Usage".into(), views: vec![View { name: String::new(), periods: periods(&|d| usage_sections(&stats, d, agent, output)) }] },
+        Tab { name: "Usage".into(), views: vec![View { name: String::new(), periods: periods(&|d| usage_sections(&stats, d, agent, output)), opens: None, kills: None }] },
         Tab {
             name: "Stats".into(),
             views: vec![
-                View { name: "Overview".into(), periods: periods(&|d| overview_sections(&stats, d)) },
-                View { name: "Models".into(), periods: periods(&|d| models_sections(&stats, d)) },
+                View { name: "Overview".into(), periods: periods(&|d| overview_sections(&stats, d)), opens: None, kills: None },
+                View { name: "Models".into(), periods: periods(&|d| models_sections(&stats, d)), opens: None, kills: None },
             ],
         },
     ])
@@ -587,6 +820,88 @@ pub fn build(agent: &Agent, settings: &Settings, output: u64, permissions: &str)
 mod tests {
     use super::*;
     use crate::stats::Stats;
+
+    /// A shell job gets a page of its own; an agent already has one further down, so it must not get two.
+    /// And deciding that by the kind field, not by the word appearing somewhere in the line, or a command
+    /// that merely mentions an agent loses its page.
+    #[test]
+    fn a_shell_job_is_listed_and_an_agent_is_not_listed_twice() {
+        // Names with spaces in them are the ordinary case for an agent: its name is what it was asked to do.
+        let listing = "1  build the docs  command  running for 3 s  (cargo build)\n\
+                       2  scan the parser  agent  answered (1 tool call, 2k tokens)  (read the parser)\n\
+                       3  hunt  command  running for 1 s  (grep -r agent src/)";
+        let rows = command_entries(Some(listing), &|id| Some(format!("output of {id}")), true);
+        let labels: Vec<String> = rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::Entry { label, .. } => Some(label.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(labels.iter().any(|l| l.contains("build the docs")), "a command is listed: {labels:?}");
+        assert!(labels.iter().any(|l| l.contains("hunt")), "even one whose command says \"agent\": {labels:?}");
+        assert!(!labels.iter().any(|l| l.contains("scan the parser")), "an agent belongs on the agents page, not here: {labels:?}");
+    }
+
+    fn pairs(rows: &[Row]) -> Vec<(&'static str, String)> {
+        rows.iter()
+            .filter_map(|r| match r {
+                Row::Pair(label, value) => Some((*label, value.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The bug: "Name" fell back to the session id, so an unnamed conversation read the same id twice under two
+    /// labels, and an older conversation's agent id, which `/jobs` and `send_message` use, was nowhere on the page.
+    #[test]
+    fn status_tells_the_session_id_from_the_agent_id() {
+        // A conversation recorded before the two were made one: two ids, each on a row of its own.
+        let rows = identity_rows("20261216-032130-8d8732", "20261216-032130-8d8732", Some("session-20261216-032130-fe37"));
+        let shown = pairs(&rows);
+        assert_eq!(shown[1], ("Session ID", "20261216-032130-8d8732".to_string()), "the bla session id, under the name bla gives it");
+        assert_eq!(shown[2], ("Agent ID", "session-20261216-032130-fe37".to_string()), "the registry id on its own row, nothing else in it");
+        assert!(!shown[0].1.contains("20261216-032130-8d8732"), "an unnamed session does not show its id as its name: {:?}", shown[0]);
+        assert!(shown[0].1.contains("none yet"), "it says plainly that it has no name: {:?}", shown[0]);
+        assert!(shown.iter().all(|(label, _)| *label != "ID"), "the bare \"ID\" is what could not be told apart");
+
+        // A conversation that has a name shows it.
+        let named = pairs(&identity_rows("20260101-000000-aaaaaa", "Fix the parser", Some("session-old-3b80")));
+        assert_eq!(named[0], ("Name", "Fix the parser".to_string()));
+        assert_eq!(named[1].1, "20260101-000000-aaaaaa");
+        assert_eq!(named[2].1, "session-old-3b80");
+    }
+
+    /// Where the agent id is the session id there is one id, shown once and said once. A second row with the
+    /// same value would be the old confusion again, and a sentence explaining that one id is one id only
+    /// suggests there is something more to know.
+    #[test]
+    fn one_id_is_shown_once_and_nothing_else_is_said_about_it() {
+        let rows = identity_rows("20261216-033035-7a8d8c", "Fix the parser", Some("20261216-033035-7a8d8c"));
+        let shown = pairs(&rows);
+        assert_eq!(shown, vec![("Name", "Fix the parser".to_string()), ("Session ID", "20261216-033035-7a8d8c".to_string())]);
+        assert!(!rows.iter().any(|r| matches!(r, Row::Note(_))), "nothing is added under it");
+    }
+
+    /// No registry record, no agent row: a missing id is not made up, and the page still says which session it is.
+    #[test]
+    fn a_conversation_with_no_agent_record_shows_only_its_session_id() {
+        let shown = pairs(&identity_rows("abc-123", "Hello", None));
+        assert_eq!(shown, vec![("Name", "Hello".to_string()), ("Session ID", "abc-123".to_string())]);
+    }
+
+    /// The lookup reads the registry: a session that was recorded finds its agent id, one that never ran does not.
+    #[test]
+    fn the_agent_id_comes_from_the_registry_record_of_the_session() {
+        let session = format!("sess-panel-{}", crate::util::random_hex(6));
+        let id = format!("session-panel-{}", crate::util::random_hex(6));
+        let mut h = crate::registry::Handle::start(&id, crate::registry::Kind::Session, None, "", "m");
+        h.session(&session);
+        assert_eq!(agent_id_for(&session, None), Some(id.clone()));
+        assert_eq!(agent_id_for(&session, Some(id.clone())), Some(id.clone()), "this process's own id, once the index holds it");
+        assert_eq!(agent_id_for(&session, Some("an-id-nothing-recorded".into())), Some(id), "an id with no record is not trusted");
+        assert_eq!(agent_id_for(&format!("never-ran-{}", crate::util::random_hex(6)), None), None);
+    }
 
     /// Stepping into an agent has to show what it actually did, read back from the events it wrote. Without
     /// this the agents page is a list of names, which is a directory and not a monitor.
@@ -624,6 +939,92 @@ mod tests {
         let empty = agent_events("task-nothing-here", 60);
         assert!(empty.iter().flat_map(|(_, r)| r.iter()).any(|r| matches!(r, Row::Note(t) if t.contains("Nothing recorded"))));
         let _ = std::fs::remove_dir_all(crate::registry::agent_dir(&id));
+    }
+
+    /// An agent is a job, with an id in the same table — but it is listed under Agents, where its state and
+    /// what it spent can be said properly. In both places it was one agent counted twice.
+    #[test]
+    fn an_agent_is_not_listed_among_the_commands() {
+        let listing = "1  lister  agent  answered (1 tool call)  (read the parser)\n\
+                       2  build  command  running for 3 s  (cargo build)";
+        let sections = agent_sections(Some(listing));
+        let (_, rows) = sections.iter().find(|(h, _)| h == "Commands").expect("a commands section");
+        let text: Vec<String> = rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::Note(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(text.iter().any(|t| t.contains("build")), "a command is listed: {text:?}");
+        assert!(!text.iter().any(|t| t.contains("lister")), "an agent is not: {text:?}");
+    }
+
+    /// Running first, finished under it: what is still going is what you came to look at.
+    #[test]
+    fn commands_are_split_into_running_and_finished() {
+        let listing = "1  build  command  running for 3 s  (cargo build)\n\
+                       2  tests  command  exited with code 0  (cargo test)";
+        let label_of = |rows: &[Row]| -> Vec<String> {
+            rows.iter()
+                .filter_map(|r| match r {
+                    Row::Entry { label, .. } => Some(label.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let going = label_of(&command_entries(Some(listing), &|_| None, true));
+        let done = label_of(&command_entries(Some(listing), &|_| None, false));
+        assert!(going.iter().any(|l| l.contains("build")) && going.len() == 1, "{going:?}");
+        assert!(done.iter().any(|l| l.contains("tests")) && done.len() == 1, "{done:?}");
+        assert!(!going.iter().any(|l| l.contains("tests")), "a finished command is not among the running: {going:?}");
+    }
+
+    /// The list is what you move through, so each entry has to say which job it is and what it has written.
+    #[test]
+    fn a_background_command_is_listed_with_what_it_wrote() {
+        let listing = "3  build  command  running for 12 s  (cargo build --release)";
+        let rows = command_entries(Some(listing), &|id| match id {
+            3 => Some("Compiling bla v3.23.0\nFinished in 8.2s".into()),
+            _ => Some(String::new()),
+        }, true);
+        let (id, label, detail) = rows
+            .iter()
+            .find_map(|r| match r {
+                Row::Entry { id, label, detail } => Some((id.clone(), label.clone(), detail.clone())),
+                _ => None,
+            })
+            .expect("the command is listed");
+        assert_eq!(id, "job:3", "picking it names the job, which is how it is stopped and read");
+        assert!(label.contains("build") && label.contains("running"), "the line says which and how it is: {label}");
+        // Two labelled parts: what was run, and what it wrote. A long command must not end up in the
+        // heading, where it would push out the one thing the heading is for.
+        let command_at = detail.iter().position(|d| d == "Command").expect("the command is labelled");
+        let output_at = detail.iter().position(|d| d == "Output").expect("the output is labelled");
+        assert!(command_at < output_at, "what was run comes before what it wrote: {detail:?}");
+        assert!(detail[command_at..output_at].iter().any(|d| d.contains("cargo build --release")), "{detail:?}");
+        assert!(detail[output_at..].iter().any(|d| d.contains("Compiling bla")), "{detail:?}");
+        assert!(!label.contains("cargo"), "the command is not in the heading: {label}");
+
+        // A command of many lines is folded rather than filling the page.
+        let long: String = (1..=20).map(|n| format!("step {n} && ")).collect();
+        let big = command_entries(Some(&format!("4  builder  command  running for 1 s  ({long})")), &|_| None, true);
+        let shown = big
+            .iter()
+            .find_map(|r| match r {
+                Row::Entry { detail, .. } => Some(detail.clone()),
+                _ => None,
+            })
+            .expect("listed");
+        assert!(shown.len() < 40, "a long command does not fill the page: {} lines", shown.len());
+
+        // One that has written nothing says so rather than showing a blank.
+        let silent = command_entries(Some("9  watcher  command  running for 2 s  (npm run watch)"), &|_| Some(String::new()), true);
+        assert!(silent.iter().any(|r| matches!(r, Row::Entry { detail, .. } if detail.iter().any(|d| d.contains("Nothing written yet")))));
+
+        // Nothing running: say so, rather than an empty page.
+        let none = command_entries(Some("No background jobs."), &|_| None, true);
+        assert!(none.iter().any(|r| matches!(r, Row::Note(t) if t.contains("Nothing running"))), "it says so when nothing is running");
     }
 
     /// Only the end of a long log is worth showing, and it must be the end.
@@ -684,8 +1085,107 @@ mod tests {
         );
         let stats = crate::stats::parse(&lines);
         let text = crate::picker::Panel::simple("Usage", vec![("".into(), limit_rows(&stats, None, now))]).text();
-        assert!(text.contains("a 2"), "two of model a went out inside the minute: {text}");
-        assert!(!text.contains("b 1"), "model b was ten minutes ago, so it is not in the minute: {text}");
+        assert!(text.contains("2 req  a"), "two of model a went out inside the minute: {text}");
+        assert!(!text.contains("1 req  b"), "model b was ten minutes ago, so it is not in the minute: {text}");
+    }
+
+    fn totals(model: &str, tokens: u64) -> crate::stats::ModelTotals {
+        crate::stats::ModelTotals { model: model.into(), requests: 1, input: tokens, output: 0, limited: 0 }
+    }
+
+    /// The rows as drawn at a width, one string per line, without the heading above them.
+    fn drawn(rows: Vec<Row>, width: usize) -> Vec<String> {
+        let panel = crate::picker::Panel::simple("U", vec![("This period".into(), rows)]);
+        crate::picker::body_lines(&panel, width, false, None)
+            .iter()
+            .skip(1)
+            .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect()
+    }
+
+    const LONG: [&str; 6] = [
+        "01 - GPT-OSS-120b - an open model released by OpenAI in August 2025",
+        "02 - Qwen3 235B A22B Instruct 2507 - the largest Qwen3 mixture of experts model hosted at JSC",
+        "03 - Llama 3.3 70B Instruct - Meta's multilingual instruction tuned model",
+        "04 - Mistral Large 2 - 123B parameter model from Mistral AI with a long context window",
+        "05 - Gemma 3 27B - Google's open weights model with image understanding",
+        "06 - Phi 4 reasoning plus",
+    ];
+
+    /// The bug: the share was every model's name and percentage joined into one `Pair`, which is one line
+    /// that loses its end. With Blablador's long names that kept the first model and dropped every figure
+    /// after it, at any width a terminal really has.
+    #[test]
+    fn the_share_of_each_model_survives_long_names_at_any_width() {
+        let by_model: Vec<_> = LONG.iter().enumerate().map(|(i, m)| totals(m, [500, 250, 120, 80, 30, 20][i])).collect();
+        let rows = share_rows(&by_model);
+        for width in [120, 100, 60, 40] {
+            let lines = drawn(share_rows(&by_model), width);
+            // Four named and the rest folded into one, each on its own line.
+            assert_eq!(lines.len(), 5, "one line a model, and one for the rest at {width}: {lines:#?}");
+            for (line, percent) in lines.iter().zip(["50%", "25%", "12%", "8%", "5%"]) {
+                assert!(line.chars().count() <= width, "a line is wider than {width}: {line:?}");
+                assert!(line.contains(&format!("{percent} ")), "the figure leads the line and is never what gets cut at {width}: {line:?}");
+            }
+            assert!(lines[0].contains("Share"), "the label is on the first line: {lines:#?}");
+            assert!(lines[1..].iter().all(|l| !l.contains("Share")), "and only on the first: {lines:#?}");
+            assert!(lines[4].contains("2 other models"), "what is left out is counted, not silently dropped: {lines:#?}");
+        }
+        // Wide enough, the name is whole.
+        assert!(drawn(rows, 120)[0].contains(LONG[0]), "a name that fits is not shortened");
+    }
+
+    #[test]
+    fn a_share_with_few_models_names_them_all_and_with_none_says_nothing() {
+        let lines = drawn(share_rows(&[totals("a", 3), totals("b", 1)]), 80);
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        assert!(lines[0].contains("75%  a") && lines[1].contains("25%  b"), "{lines:#?}");
+        assert!(share_rows(&[]).is_empty(), "no models, no row");
+        // Nothing but empty requests must not divide by zero.
+        assert!(drawn(share_rows(&[totals("a", 0)]), 80)[0].contains("0%"));
+        // One model over the limit is "1 other model", not "1 other models".
+        let five: Vec<_> = ["a", "b", "c", "d", "e"].iter().map(|m| totals(m, 1)).collect();
+        assert!(drawn(share_rows(&five), 80)[4].contains("1 other model") && !drawn(share_rows(&five), 80)[4].contains("models"));
+    }
+
+    /// Same fault, same page: the requests of the last minute are the count that predicts a refusal, so the
+    /// number has to be there for every model even when its name takes the whole line.
+    #[test]
+    fn the_last_minute_keeps_each_models_count_beside_a_long_name() {
+        let recent: Vec<(String, usize)> = LONG.iter().enumerate().map(|(i, m)| (m.to_string(), 9 - i)).collect();
+        for width in [100, 60, 40] {
+            let lines = drawn(rate_rows(&recent), width);
+            assert_eq!(lines.len(), 5, "{lines:#?}");
+            assert!(lines[0].contains("Last minute") && lines[0].contains("9 req"), "{lines:#?}");
+            assert!(lines[1].contains("8 req") && lines[3].contains("6 req"), "{lines:#?}");
+            // Five and four, past the first four, folded into one line of nine.
+            assert!(lines[4].contains("9 req  2 other models"), "the rest are summed: {lines:#?}");
+            assert!(lines.iter().all(|l| l.chars().count() <= width), "{lines:#?}");
+        }
+        assert!(drawn(rate_rows(&[]), 80)[0].contains("nothing in the last minute"));
+    }
+
+    /// The Models page put the name in the label, and a label was never cut, so a long name pushed the
+    /// figures out past the edge of the screen.
+    #[test]
+    fn the_models_page_keeps_its_figures_on_screen_beside_a_long_name() {
+        let stats = crate::stats::parse(
+            &LONG
+                .iter()
+                .enumerate()
+                .map(|(i, m)| format!("{{\"t\":{},\"type\":\"request\",\"model\":\"{m}\",\"in\":{},\"out\":10,\"s\":\"s\"}}\n", 100 + i, 1000 * (i + 1)))
+                .collect::<String>(),
+        );
+        for width in [120, 80, 60] {
+            let panel = crate::picker::Panel::simple("S", models_sections(&stats, None));
+            let page: Vec<String> = crate::picker::body_lines(&panel, width, false, None)
+                .iter()
+                .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+                .collect();
+            let facts: Vec<&String> = page.iter().filter(|l| l.contains("% · in ")).collect();
+            assert_eq!(facts.len(), LONG.len(), "every model has its line at {width}: {page:#?}");
+            assert!(page.iter().all(|l| l.chars().count() <= width), "nothing runs past {width} columns: {page:#?}");
+        }
     }
 
     #[test]

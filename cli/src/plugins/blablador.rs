@@ -32,6 +32,15 @@ struct Api {
 }
 
 impl Api {
+    /// Whether this is Blablador itself, by the same rule [`blablador::helper_model`] uses.
+    ///
+    /// It matters for the catalog: the one-line description of a model is written by Blablador's own
+    /// `alias-fast`, so against any other endpoint there is nothing to write it with, and looking the model up
+    /// on the web first can only spend requests and send that endpoint's model names out.
+    fn is_blablador(&self) -> bool {
+        self.endpoint.trim().trim_end_matches('/') == crate::config::DEFAULT_ENDPOINT.trim_end_matches('/')
+    }
+
     /// The key to send now: one saved since this was built wins, so `/login` in the chat takes effect at once.
     fn live_key(&self) -> Result<String, String> {
         let key = crate::secret::api_key().filter(|k| !k.trim().is_empty()).unwrap_or_else(|| self.key.clone());
@@ -361,8 +370,11 @@ impl Catalog {
         }
         let mut looked = 0;
         for (id, root) in &served {
-            let known = self.entries.lock().unwrap().get(id).is_some_and(|e| e["about"].as_str().is_some_and(|a| !a.is_empty()));
-            if known {
+            let settled = self.entries.lock().unwrap().get(id).is_some_and(|e| {
+                // Either it has a description, or it has already been looked for and not found.
+                e["about"].as_str().is_some_and(|a| !a.is_empty()) || e["tried"].as_str().is_some()
+            });
+            if settled {
                 continue;
             }
             // Names served from the same weights share a description.
@@ -372,11 +384,26 @@ impl Catalog {
             let about = match KNOWN.iter().find(|(k, _)| k == id) {
                 Some((_, about)) => about.to_string(),
                 None if sibling.is_some() => sibling.unwrap_or_default(),
+                // Only against Blablador. The one line is written by Blablador's own helper model, so against
+                // any other endpoint the lookups cannot produce anything at all — and what they do instead is
+                // send that endpoint's model names, which on a local server are the user's own, to
+                // huggingface.co and a search engine on every session start.
+                None if !self.api.is_blablador() => continue,
                 None if looked < limit => {
                     looked += 1;
                     match self.describe(id, root) {
                         Ok(a) => a,
-                        Err(_) => continue,
+                        // A lookup that found nothing is remembered too. This catalog's whole promise is to
+                        // describe each model *once*; a failure was the one case where it did not, so the same
+                        // model was asked about on the web again at every session start, for ever.
+                        Err(_) => {
+                            self.entries.lock().unwrap().insert(
+                                id.clone(),
+                                json!({"root": root, "about": "", "served": true, "seen": crate::util::today(), "tried": crate::util::today()}),
+                            );
+                            self.save();
+                            continue;
+                        }
                     }
                 }
                 None => continue,

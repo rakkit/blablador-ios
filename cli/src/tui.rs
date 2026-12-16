@@ -110,7 +110,19 @@ const ACCENT: Color = Color::Rgb(0xf2, 0xb1, 0x34);
 /// A link on the status line, underlined and clickable.
 const LINK: Color = Color::Rgb(0x61, 0xaf, 0xef);
 /// Lines of a tool's output shown before it is opened.
-const PREVIEW: usize = 3;
+/// How many lines of something long are shown before the rest is folded away. The user's `previewLines`
+/// setting, kept here because it is read while drawing every frame, by the same code whether it is a tool's
+/// output, an agent's answer or a message that arrived.
+static PREVIEW_LINES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(3);
+
+fn preview() -> usize {
+    PREVIEW_LINES.load(Ordering::Relaxed).max(1)
+}
+
+/// Set once from settings when the chat starts.
+pub fn set_preview(lines: usize) {
+    PREVIEW_LINES.store(lines.clamp(1, 200), Ordering::Relaxed);
+}
 
 /// The next verb: the clock picks one, and if it is the one before, then another. So the thinking, each tool call
 /// and the status line never say the same word twice in a row, as the apps pick a fresh one every time.
@@ -136,6 +148,9 @@ enum Kind {
     Tool,
     Output,
     Notice,
+    /// Something another session said. Folded, like thinking: what matters at a glance is that one arrived
+    /// and who from, and the words themselves are one keypress away.
+    Message,
     Error,
 }
 
@@ -147,6 +162,9 @@ struct Item {
     title: String,
     /// Tool: its output, once it ended.
     output: Option<ToolOutput>,
+    /// Tool: what it has written so far, while it is still running. A long command used to show nothing at
+    /// all until it ended, so there was no way to tell a slow job from a stuck one.
+    live: String,
     open: bool,
     done: bool,
     started: Instant,
@@ -166,6 +184,7 @@ impl Item {
             text: text.into(),
             title: String::new(),
             output: None,
+            live: String::new(),
             open: false,
             done: true,
             started: Instant::now(),
@@ -180,7 +199,9 @@ impl Item {
     fn foldable(&self) -> bool {
         match self.kind {
             Kind::Thinking => self.done && !self.text.trim().is_empty(),
-            Kind::Tool => self.output.as_ref().is_some_and(|o| o.content.lines().count() > PREVIEW),
+            // Foldable only when there is something folded away: a short message is simply shown.
+            Kind::Message => self.text.trim_end().lines().count() > preview(),
+            Kind::Tool => self.output.as_ref().is_some_and(|o| o.content.lines().count() > preview()),
             _ => false,
         }
     }
@@ -200,6 +221,101 @@ struct Question {
     answer: Sender<Approval>,
 }
 
+/// An agent's conversation, as the transcript shows it while you are looking at that agent.
+#[derive(Clone)]
+struct Viewed {
+    id: String,
+    name: String,
+    /// Whether it is on a board, so whether anything you type can reach it.
+    member: bool,
+    /// What it has said, newest last, re-read as it works.
+    lines: Vec<(bool, String)>,
+    /// How big its log was when that was read, so an unchanged log is not parsed again.
+    size: u64,
+    looked: Option<Instant>,
+}
+
+/// A duration in the fewest characters that still say it: 48s, 3m 12s, 1h 04m.
+fn spell_short(seconds: u64) -> String {
+    match seconds {
+        s if s < 60 => format!("{s}s"),
+        s if s < 3600 => format!("{}m {:02}s", s / 60, s % 60),
+        s => format!("{}h {:02}m", s / 3600, (s % 3600) / 60),
+    }
+}
+
+/// Where you are standing: the agent you have gone into, or this conversation.
+fn here(s: &State) -> String {
+    match &s.viewing {
+        Some(seen) => seen.id.clone(),
+        None => crate::registry::self_id().unwrap_or_default(),
+    }
+}
+
+/// The rows of the strip under the input box, after the row that goes up: the agents working for whatever you
+/// are standing in, and the one you are inside even when it has stopped working.
+///
+/// One level at a time, like a folder. An agent may itself start agents, and a strip that only ever showed
+/// main's children could not reach a grandchild at all, while a strip that showed the whole tree flattened
+/// would stop saying who is working for whom. So the strip is the contents of where you are, and the first
+/// row takes you up — which also makes it the way out, at any depth.
+///
+/// The agent you went into stays on it even once it has stopped working, because otherwise going into one
+/// that then finished left the conversation showing that agent and nothing on screen to leave it by.
+fn strip(s: &State) -> Vec<Running> {
+    let at = here(s);
+    let mut rows: Vec<Running> = s.tree.iter().filter(|(parent, working, _)| *working && *parent == at).map(|(_, _, row)| row.clone()).take(5).collect();
+    // Background jobs stand beside the agents, because from where the user sits they are the same thing:
+    // something this conversation started that is still going. A command moved to the background used to
+    // vanish from the screen entirely, which is indistinguishable from it having been killed.
+    //
+    // Read from state rather than from the job table, so that what the strip shows is decided in one place,
+    // once a second, and a test can say what is running without a real job existing.
+    if s.viewing.is_none() {
+        rows.extend(s.jobs.iter().cloned());
+    }
+    if let Some(seen) = &s.viewing {
+        if !rows.iter().any(|r| r.id == seen.id) {
+            // Shown as a row of its own so there is always something marked as where you are.
+            let known = s.tree.iter().find(|(_, _, row)| row.id == seen.id).map(|(_, _, row)| row.clone());
+            rows.insert(0, known.unwrap_or(Running { name: seen.name.clone(), doing: "idle".into(), member: seen.member, id: seen.id.clone(), job: None, seconds: 0, tokens: 0 }));
+        }
+    }
+    rows
+}
+
+/// What the first row of the strip goes back to: the agent above the one you are in, and its name.
+///
+/// Nothing when you are already at the top. With nesting this is "up one", not "all the way home": walking
+/// down a tree and being thrown to the root on the way back is not how anyone expects to move around one.
+fn above(s: &State) -> Option<(String, String)> {
+    let seen = s.viewing.as_ref()?;
+    let parent = s.tree.iter().find(|(_, _, row)| row.id == seen.id).map(|(parent, _, _)| parent.clone()).unwrap_or_default();
+    let me = crate::registry::self_id().unwrap_or_default();
+    if parent.is_empty() || parent == me {
+        return Some((String::new(), "main".into()));
+    }
+    let name = s.tree.iter().find(|(_, _, row)| row.id == parent).map(|(_, _, row)| row.name.clone()).unwrap_or_else(|| "main".into());
+    Some((parent, name))
+}
+
+/// An agent working for this conversation, as the strip under the box shows it.
+#[derive(Clone)]
+struct Running {
+    name: String,
+    doing: String,
+    /// How to reach it. A named member is posted to; anything else has no channel to talk on.
+    member: bool,
+    /// Its registry id, so its conversation can be found.
+    id: String,
+    /// For a background job rather than an agent: its job number, which is how it is read and stopped.
+    job: Option<usize>,
+    /// How long it has been going, and what it has spent. The first question about anything still running is
+    /// how long it has been at it.
+    seconds: u64,
+    tokens: u64,
+}
+
 /// A question the model put to the user, with its own options rather than the approval prompt's fixed three.
 /// Separate from `Question` because that one answers "may this tool run"; this one answers "which of these".
 struct Choice {
@@ -214,6 +330,10 @@ struct Hits {
     transcript: Rect,
     bar: Option<Rect>,
     jump: Option<Rect>,
+    /// The "Ctrl-B backgrounds it" words on the status line, which can be clicked instead of typed. A key a
+    /// terminal multiplexer eats is no use on its own, and a thing you are told you can do should be doable
+    /// where you are told it.
+    background: Option<Rect>,
     input: Rect,
     buttons: Vec<(Rect, Approval)>,
     suggestions: Vec<(Rect, usize)>,
@@ -241,6 +361,9 @@ struct Info {
     model: String,
     effort: String,
     cwd: String,
+    /// What this conversation is called. Shown so that after /resume or /rename you can see which one you
+    /// are in: an id is not something anyone recognises, and two terminals look identical without it.
+    name: String,
     input_tokens: u64,
     output_tokens: u64,
     /// The last answer's time to first word and tokens per second.
@@ -321,10 +444,33 @@ struct State {
     choice: Option<Choice>,
     /// The agents working for this conversation right now, as name and what each is doing. Refreshed on the
     /// clock rather than on every keystroke: it comes off disk, and only changes when an agent does.
-    running: Vec<(String, String)>,
+    /// How far the mailbox has been taken in but not yet written down as read. Kept apart from `inbox_at`
+    /// so that a message is only recorded as read once it has actually reached the model.
+    read_to: u64,
+    /// Which agent's mailbox `inbox_at` counts into. Identity changes when the conversation does (/resume,
+    /// /new), and a cursor into one mailbox means nothing in another: carried over, it either skipped new
+    /// mail or replayed old mail, depending on which box was longer.
+    inbox_for: String,
+    /// Background jobs still running, as the strip shows them. Refreshed with the rest, once a second.
+    jobs: Vec<Running>,
+    /// Lines going to the model that the user did not type, so they are not echoed back as theirs nor kept
+    /// in the history they walk through with the arrows.
+    silent: Vec<String>,
+    /// Messages that have arrived and are waiting to be handed to the model, framed. Held here rather than
+    /// sent straight on, because the screen draws from a thread that has no way to start a turn.
+    delivering: Vec<String>,
+    /// This conversation's whole tree: (parent id, whether it is working, the row). One level of it is drawn
+    /// at a time; keeping all of it is what lets going into an agent show that agent's own agents.
+    tree: Vec<(String, bool, Running)>,
     looked: Option<Instant>,
     /// Which row of the strip is picked: 0 is main, then one per agent.
     agent_row: usize,
+    /// How far through this session's mailbox has already been shown.
+    inbox_at: u64,
+    /// The agent whose conversation the transcript is showing, if not this one. Looking at an agent means
+    /// reading what it is actually saying, in the place you read everything else — not a summary of it on a
+    /// page of its own.
+    viewing: Option<Viewed>,
     selected_button: usize,
     commands: Vec<(String, String)>,
     suggestion: usize,
@@ -385,9 +531,16 @@ impl State {
             steering: Vec::new(),
             question: None,
             choice: None,
-            running: Vec::new(),
+            viewing: None,
+            jobs: Vec::new(),
+            read_to: 0,
+            inbox_for: String::new(),
+            silent: Vec::new(),
+            delivering: Vec::new(),
+            tree: Vec::new(),
             looked: None,
             agent_row: 0,
+            inbox_at: 0,
             selected_button: 0,
             commands: Vec::new(),
             now: None,
@@ -403,7 +556,7 @@ impl State {
             chord_x: false,
             toast: None,
             quit_armed: None,
-            info: Info { model: String::new(), effort: String::new(), cwd: String::new(), input_tokens: 0, output_tokens: 0, speed: None, congestion: None, pr: None },
+            info: Info { model: String::new(), effort: String::new(), cwd: String::new(), name: String::new(), input_tokens: 0, output_tokens: 0, speed: None, congestion: None, pr: None },
             voice: None,
             hits: Hits::default(),
             stop: false,
@@ -445,6 +598,12 @@ impl State {
 
     /// Commands matching what is typed, while the input is a / command without arguments yet.
     fn suggestions(&self) -> Vec<usize> {
+        // Not while walking back through history. A recalled line that happens to be a command would otherwise
+        // open the list, and the list takes the arrows — so Up and Down stopped moving through history and
+        // there was no way back out to the rest of it.
+        if self.browsing.is_some() {
+            return Vec::new();
+        }
         if self.hide_suggestions || self.question.is_some() || self.input.first() != Some(&'/') || self.input.contains(&' ') || self.input.contains(&'\n') {
             return Vec::new();
         }
@@ -504,9 +663,16 @@ impl Screen {
             steering: Vec::new(),
             question: None,
             choice: None,
-            running: Vec::new(),
+            viewing: None,
+            jobs: Vec::new(),
+            read_to: 0,
+            inbox_for: String::new(),
+            silent: Vec::new(),
+            delivering: Vec::new(),
+            tree: Vec::new(),
             looked: None,
             agent_row: 0,
+            inbox_at: 0,
             selected_button: 0,
             commands: Vec::new(),
             now: None,
@@ -522,7 +688,7 @@ impl Screen {
             chord_x: false,
             toast: None,
             quit_armed: None,
-            info: Info { model: String::new(), effort: String::new(), cwd: String::new(), input_tokens: 0, output_tokens: 0, speed: None, congestion: None, pr: None },
+            info: Info { model: String::new(), effort: String::new(), cwd: String::new(), name: String::new(), input_tokens: 0, output_tokens: 0, speed: None, congestion: None, pr: None },
             voice: None,
             hits: Hits::default(),
             stop: false,
@@ -583,6 +749,21 @@ impl Screen {
         });
     }
 
+    /// Names the conversation on the status line and in the terminal's own title bar.
+    ///
+    /// The title bar is where a person looks to tell one window from another, and with several bla terminals
+    /// open they are otherwise indistinguishable. Set again after /rename and /resume, because that is
+    /// exactly when which conversation you are in has just changed.
+    pub fn set_session(&self, name: &str) {
+        self.with(|s| s.info.name = crate::util::clip(name.trim(), 60).to_string());
+        // OSC 2. Terminals that do not know it ignore it; the string is cleaned first so a conversation
+        // named from a prompt cannot write control codes into the title.
+        let clean: String = name.trim().chars().filter(|c| !c.is_control()).take(60).collect();
+        let mut out = std::io::stdout();
+        let _ = write!(out, "\x1b]2;{clean} — bla\x07");
+        let _ = out.flush();
+    }
+
     /// The commands that run at once, also while an answer is being written.
     pub fn set_immediate(&self, now: crate::plugin::Immediate) {
         self.state.lock().unwrap().now = Some(now);
@@ -594,6 +775,22 @@ impl Screen {
     }
 
     /// Keep a single owner of terminal input. Closing the picker drops its sender.
+    /// Goes to an agent: the transcript becomes its conversation and the box addresses it. Called when a page
+    /// of agents is used to pick one, so looking at the list and going to one are the same gesture.
+    pub fn view_agent(&self, id: &str) {
+        let lines = agent_lines(id);
+        let found = crate::registry::all().into_iter().find(|a| a.id == id);
+        let name = found
+            .as_ref()
+            .map(|a| if a.name.trim().is_empty() { a.kind.label().to_string() } else { a.name.clone() })
+            .unwrap_or_else(|| id.to_string());
+        let member = found.map(|a| a.kind == crate::registry::Kind::Member).unwrap_or(false);
+        self.with(|s| {
+            s.viewing = Some(Viewed { id: id.to_string(), name: crate::util::clip(&name, 18).to_string(), member, lines, size: 0, looked: Some(Instant::now()) });
+            s.top = None;
+        });
+    }
+
     pub fn session_dialog(&self, dialog: crate::picker::Dialog) -> Option<String> {
         let (send, receive) = channel();
         self.with(|s| s.sessions = Some((dialog, send)));
@@ -615,8 +812,19 @@ impl Screen {
     }
 
     /// A question from an earlier session, drawn again on resuming.
+    /// A line of the conversation as it is replayed. Mail that arrived is drawn as the envelope it was, not
+    /// as a wall of tags the user appears to have typed: the model was given the framed text and the record
+    /// keeps it, but a person reading their own conversation back should see what they saw at the time.
     pub fn replay_user(&self, text: &str) {
-        self.with(|s| s.push(Item::new(Kind::User, clean(text))));
+        match crate::registry::unquoted(text) {
+            Some((title, body)) => self.with(|s| {
+                let mut item = Item::new(Kind::Message, clean(&body));
+                item.title = title;
+                item.done = true;
+                s.push(item);
+            }),
+            None => self.with(|s| s.push(Item::new(Kind::User, clean(text)))),
+        }
     }
 
     /// Plain output, such as a command's.
@@ -639,6 +847,15 @@ impl Screen {
             s.selection = None;
             s.info.input_tokens = 0;
             s.info.output_tokens = 0;
+            // The conversation on screen has been replaced, so everything that pointed into the old one goes
+            // with it. Left behind, the transcript still showed the previous chat's agent, what you typed was
+            // addressed to it, and mail queued for the old identity would have been handed to the new one.
+            s.viewing = None;
+            s.agent_row = 0;
+            s.delivering.clear();
+            s.silent.clear();
+            s.inbox_for.clear();
+            s.inbox_at = 0;
         });
     }
 
@@ -704,11 +921,22 @@ impl Screen {
             if let Some(i) = s.queued.iter().position(|q| *q == line) {
                 s.queued.remove(i);
             }
-            if !line.trim().is_empty() {
+            // A message that arrived on its own is already on screen as an envelope, and the user never typed
+            // it, so it is neither echoed back as something they said nor put in their history to walk through.
+            let own = match s.silent.iter().position(|q| *q == line) {
+                Some(i) => {
+                    s.silent.remove(i);
+                    false
+                }
+                None => true,
+            };
+            if own && !line.trim().is_empty() {
                 s.history.retain(|h| *h != line);
                 s.history.push(line.clone());
             }
-            s.push(Item::new(Kind::User, clean(&line)));
+            if own {
+                s.push(Item::new(Kind::User, clean(&line)));
+            }
             s.top = None;
             s.busy = true;
             s.verb = next_verb(&mut s.last_verb);
@@ -1193,6 +1421,25 @@ fn render(item: &Item, width: usize, tick: usize) -> Vec<Row> {
             Style::default().add_modifier(Modifier::BOLD),
         )),
         Kind::Answer => rows.extend(markdown(item.text.trim_matches('\n'), width, "● ", Style::default())),
+        Kind::Message => {
+            let mut w = Wrap::new(width, ("✉ ", Style::default().fg(ACCENT)), ("  ", dim));
+            w.text(&item.title, Style::default().add_modifier(Modifier::BOLD));
+            rows.extend(w.finish());
+            // The beginning is always there, and only what does not fit is folded away — the same rule a
+            // tool's output follows. A message short enough to read at a glance should never need a click,
+            // and a long one should never push everything else off the screen.
+            let lines: Vec<&str> = item.text.trim_end().lines().collect();
+            let shown = if item.open { lines.len() } else { preview().min(lines.len()) };
+            let text = lines[..shown].join("\n");
+            if !text.is_empty() {
+                rows.extend(wrapped(&text, width, ("  ⎿ ", dim), ("    ", dim), Style::default()));
+            }
+            if lines.len() > shown {
+                rows.extend(wrapped(&format!("… {} more lines (click to show)", lines.len() - shown), width, ("    ", dim), ("    ", dim), dim));
+            } else if item.open && lines.len() > preview() {
+                rows.extend(wrapped("(click to hide)", width, ("    ", dim), ("    ", dim), dim));
+            }
+        }
         Kind::Thinking => {
             let star = if item.done { "✻ ".to_string() } else { format!("{} ", SPINNER[tick % SPINNER.len()]) };
             // The same potato verbs the apps use while a reply is being worked out.
@@ -1241,17 +1488,20 @@ fn render(item: &Item, width: usize, tick: usize) -> Vec<Row> {
                 w.text(&format!("  {}", elapsed(item.took)), dim);
             }
             rows.extend(w.finish());
+            if item.output.is_none() && !item.live.trim().is_empty() {
+                rows.extend(wrapped(item.live.trim_end(), width, ("  ⎿ ", dim), ("    ", dim), dim));
+            }
             if let Some(o) = &item.output {
                 let style = if o.is_error { Style::default().fg(Color::Red) } else { dim };
                 let lines: Vec<&str> = o.content.trim_end().lines().collect();
-                let shown = if item.open { lines.len() } else { PREVIEW.min(lines.len()) };
+                let shown = if item.open { lines.len() } else { preview().min(lines.len()) };
                 let text = lines[..shown].join("\n");
                 if !text.is_empty() {
                     rows.extend(wrapped(&text, width, ("  ⎿ ", dim), ("    ", dim), style));
                 }
                 if lines.len() > shown {
                     rows.extend(wrapped(&format!("… {} more lines (click to show)", lines.len() - shown), width, ("    ", dim), ("    ", dim), dim));
-                } else if item.open && lines.len() > PREVIEW {
+                } else if item.open && lines.len() > preview() {
                     rows.extend(wrapped("(click to hide)", width, ("    ", dim), ("    ", dim), dim));
                 }
             }
@@ -1340,17 +1590,103 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
     // Who is working, re-read about once a second: it comes off disk and only changes when an agent does.
     if s.looked.is_none_or(|at| at.elapsed() > Duration::from_millis(900)) {
         s.looked = Some(Instant::now());
-        let me = crate::registry::self_id();
-        s.running = crate::registry::all()
+        // This conversation's tree, not every agent on the machine — one file, by where records are kept.
+        // Another chat's workers are not yours to watch or talk to, and listing them beside "main" says they
+        // are. The whole tree is kept, not just the top level, so going into an agent can show *its* agents.
+        s.tree = crate::registry::mine()
             .into_iter()
-            .filter(|a| a.state == crate::registry::State::Working && Some(&a.id) != me.as_ref())
             .map(|a| {
-                let name = if a.name.trim().is_empty() { a.kind.label().to_string() } else { a.name.clone() };
-                (crate::util::clip(&name, 18).to_string(), crate::util::clip(&a.doing, 36).to_string())
+                // While it is working, time runs now — not to its last record. An agent waiting on a long
+                // command writes nothing, so measuring to its last line froze the clock at a second or two
+                // for exactly the jobs anyone would want to time.
+                let until = if a.state == crate::registry::State::Working { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(a.at) } else { a.at };
+                let row = Running {
+                    name: crate::util::clip(if a.name.trim().is_empty() { a.kind.label() } else { &a.name }, 18).to_string(),
+                    doing: crate::util::clip(&a.doing, 36).to_string(),
+                    member: a.kind == crate::registry::Kind::Member,
+                    id: a.id.clone(),
+                    job: None,
+                    seconds: until.saturating_sub(a.started),
+                    tokens: a.tokens,
+                };
+                (a.parent.unwrap_or_default(), a.state == crate::registry::State::Working, row)
+            })
+            .collect();
+        // Not the one being waited for: that is already on screen as the running tool call, and listing it
+        // again as something in the background says it has been put there when it has not.
+        let waiting_on = crate::jobs::foreground();
+        s.jobs = crate::jobs::table()
+            .all()
+            .into_iter()
+            // Not an agent: an agent is already a row of its own, from the registry, where it says what it
+            // is doing rather than how long its job has been open. Listed from both it appeared twice —
+            // once as itself and once as what looked like a command it was running.
+            .filter(|j| j.sort != crate::jobs::Sort::Agent)
+            .filter(|j| j.running && Some(j.id) != waiting_on)
+            .map(|j| Running {
+                name: crate::util::clip(&j.name, 18).to_string(),
+                doing: crate::util::clip(&j.status, 36).to_string(),
+                member: false,
+                id: format!("job:{}", j.id),
+                job: Some(j.id),
+                seconds: j.seconds,
+                tokens: 0,
             })
             .take(5)
             .collect();
-        s.agent_row = s.agent_row.min(s.running.len());
+        s.agent_row = s.agent_row.min(strip(s).len());
+    }
+    // Anything that was let go and has since ended says so, into the mailbox of whoever started it. Done from
+    // here because the screen already beats once a second, so no job needs a thread sitting and waiting.
+    crate::jobs::table().reap();
+    // What the command in hand has written so far, under the tool call that is running. Read every frame and
+    // never consumed, so what the model later reads with bash_output is untouched.
+    if let Some(job) = crate::jobs::foreground() {
+        if let Some(text) = crate::jobs::table().peek(job, preview().max(8)) {
+            if let Some(item) = s.items.iter_mut().rev().find(|i| i.kind == Kind::Tool && i.output.is_none()) {
+                if item.live != text {
+                    item.live = text;
+                    item.cache = None;
+                }
+            }
+        }
+    }
+    // Mail from another session. It is shown as it arrives rather than waiting for the model to go and look,
+    // because a message nobody is told about is not a message.
+    //
+    // And it is handed to the model, not merely announced. A message that sits in a box until somebody thinks
+    // to call `read_messages` is a message that is never answered: the whole reason to write to another
+    // session is that something there should happen. Only when this conversation is free, though — never into
+    // the middle of an answer, a question waiting for the user, or a compaction — so it is held until then.
+    if let Some(me) = crate::registry::self_id() {
+        // Where this conversation had read up to when it last ran. Without it, starting bla again delivered
+        // every message in the mailbox afresh.
+        if s.inbox_for != me {
+            s.inbox_at = crate::registry::marked(&me);
+            s.inbox_for = me.clone();
+        }
+        let (arrived, next) = crate::registry::inbox(&me, s.inbox_at);
+        if !arrived.is_empty() {
+            // Moved in memory now, so the next frame does not pick the same mail up again — but not written
+            // down until it has actually been handed over. Recording it as read while it is still queued
+            // means a bla that is closed or killed in between loses the message for good.
+            s.inbox_at = next;
+            s.read_to = next;
+            for message in arrived {
+                let who = if message.from_name.trim().is_empty() { message.from.clone() } else { message.from_name.clone() };
+                let mut item = Item::new(Kind::Message, clean(message.text.trim()));
+                item.title = format!("Message from {}", crate::util::clip(&who, 40));
+                item.done = true;
+                s.push(item);
+                // Framed as what it is on the way in, so that what another session wrote arrives as
+                // something said, and not as a line of this conversation's own instructions. The frame is
+                // for the model; the envelope above is what a person reads, so the tags are not shown twice.
+                let framed = crate::registry::quoted(&message);
+                s.silent.push(framed.clone());
+                s.delivering.push(framed);
+            }
+            s.toast("A message arrived");
+        }
     }
     let status_h = if s.busy || s.toast.is_some() { 1 } else { 0 };
     let voice_h = if s.voice.is_some() { 1 } else { 0 };
@@ -1359,15 +1695,52 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
     let queue_h = (s.queued.len() + s.steering.len()).min(3) as u16;
     // main, plus whatever agents are working right now. Nothing is shown when nothing is running: a strip that
     // is always there is furniture, and the point is to notice when something else is going on.
-    let running = s.running.clone();
+    //
+    // While you are inside an agent the strip is always drawn, and the agent you are in is on it even when it
+    // has stopped working. It is the way back: without it, going into an agent that then finished — or into an
+    // idle one from /jobs — left the conversation showing that agent with nothing on screen saying how to
+    // leave it.
+    let running = strip(s);
     let agents_h = if running.is_empty() { 0 } else { running.len() as u16 + 1 };
     bottom.push((status_h, "status"));
     let below = status_h + voice_h + question_h + choice_h + agents_h + queue_h + input_rows + 2 + 1;
     let transcript = Rect { x: 0, y: 0, width: area.width, height: area.height.saturating_sub(below) };
     let mut y = transcript.height;
 
-    // The conversation.
+    // The conversation — this one, or the agent being looked at.
     let width = transcript.width.saturating_sub(2).max(10) as usize;
+    if let Some(seen) = &mut s.viewing {
+        // Re-read about once a second, so a running agent is watched rather than frozen — but only when its
+        // log has actually grown. Parsing the whole thing every second on the drawing thread made going into
+        // a long-running agent feel stuck, and a log holds one line per piece of a reply, so "the whole
+        // thing" is thousands of lines within a minute or two.
+        if seen.looked.is_none_or(|at| at.elapsed() > Duration::from_millis(900)) {
+            seen.looked = Some(Instant::now());
+            let size = std::fs::metadata(crate::registry::log_of(&seen.id)).map(|m| m.len()).unwrap_or(0);
+            if size != seen.size || seen.lines.is_empty() {
+                seen.size = size;
+                seen.lines = agent_lines(&seen.id);
+            }
+        }
+        let seen = s.viewing.clone().expect("just checked");
+        let mut rows: Vec<Line> = Vec::new();
+        for (mine, text) in &seen.lines {
+            for (i, part) in crate::picker::wrap(text, width.saturating_sub(2)).iter().enumerate() {
+                let mark = if i > 0 { "  " } else if *mine { "· " } else { "› " };
+                let style = if *mine { Style::default() } else { Style::default().add_modifier(Modifier::BOLD) };
+                rows.push(Line::from(vec![Span::styled(mark, dim), Span::styled(part.to_string(), style)]));
+            }
+        }
+        if rows.is_empty() {
+            rows.push(Line::from(Span::styled(format!("@{} has not said anything yet.", seen.name), dim)));
+        }
+        let height = transcript.height as usize;
+        let first = rows.len().saturating_sub(height);
+        for (i, row) in rows.into_iter().skip(first).take(height).enumerate() {
+            frame.render_widget(Paragraph::new(row), Rect { x: 2, y: transcript.y + i as u16, width: width as u16, height: 1 });
+        }
+        y = transcript.height;
+    } else {
     let mut flat: Vec<(usize, usize)> = Vec::new();
     for (i, item) in s.items.iter_mut().enumerate() {
         let animated = !item.done;
@@ -1437,9 +1810,26 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
             Line::from(vec![
                 Span::styled(format!("  {} ", SPINNER[tick % SPINNER.len()]), Style::default().fg(ACCENT)),
                 Span::styled(format!("{}… ", s.verb), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
-                Span::styled(format!("({} · Esc to stop)", elapsed(s.since.elapsed())), dim),
+                // What you can do about it, where you are already looking. The input box says this too, but
+                // only while it is empty and only in grey behind the cursor — so the one key that gets a long
+                // command out of your way was, in practice, invisible.
+                Span::styled(
+                    match crate::jobs::foreground() {
+                        Some(_) => format!("({} · Esc stops it · ", elapsed(s.since.elapsed())),
+                        None => format!("({} · Esc to stop)", elapsed(s.since.elapsed())),
+                    },
+                    dim,
+                ),
+                Span::styled(if crate::jobs::foreground().is_some() { "Ctrl-B backgrounds it" } else { "" }, Style::default().fg(ACCENT)),
+                Span::styled(if crate::jobs::foreground().is_some() { ")" } else { "" }, dim),
             ])
         };
+        // Where those words are, so a click on them does what they say.
+        if s.toast.is_none() && crate::jobs::foreground().is_some() {
+            let before = format!("  {} {}… ({} · Esc stops it · ", SPINNER[tick % SPINNER.len()], s.verb, elapsed(s.since.elapsed()));
+            let at = before.width() as u16;
+            hits.background = Some(Rect { x: at, y, width: "Ctrl-B backgrounds it".width() as u16, height: 1 });
+        }
         frame.render_widget(Paragraph::new(line), Rect { x: 0, y, width: area.width, height: 1 });
         y += 1;
     }
@@ -1464,6 +1854,8 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
             Rect { x: 0, y, width: area.width, height: 1 },
         );
         y += 1;
+    }
+
     }
 
     // A question with buttons.
@@ -1502,22 +1894,104 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
         y += question_h;
     }
 
-    // main and the agents working for it, with the selected one marked. /jobs opens the one you pick.
-    if agents_h > 0 {
-        let here = Line::from(vec![
-            Span::styled(if s.agent_row == 0 { "● " } else { "○ " }, Style::default().fg(ACCENT)),
-            Span::styled("main", if s.agent_row == 0 { Style::default().add_modifier(Modifier::BOLD) } else { dim }),
-        ]);
-        frame.render_widget(Paragraph::new(here), Rect { x: 2, y, width: area.width.saturating_sub(2), height: 1 });
+    // Messages waiting for the answer to end, and steers waiting for its next step.
+    for (mark, q) in s.steering.iter().map(|q| ("  ↪ ", q)).chain(s.queued.iter().map(|q| ("  ⏳ ", q))).take(3) {
+        let line = Line::from(vec![Span::styled(mark, dim), Span::styled(crate::util::clip(q.lines().next().unwrap_or_default(), 300).to_string(), dim)]);
+        frame.render_widget(Paragraph::new(line), Rect { x: 0, y, width: area.width, height: 1 });
         y += 1;
-        for (i, (name, what)) in running.iter().enumerate() {
-            let picked = s.agent_row == i + 1;
-            let line = Line::from(vec![
-                Span::styled(if picked { "● " } else { "○ " }, Style::default().fg(ACCENT)),
-                Span::styled(name.clone(), if picked { Style::default().add_modifier(Modifier::BOLD) } else { dim }),
-                Span::styled(format!("  {what}"), dim),
-            ]);
-            frame.render_widget(Paragraph::new(line), Rect { x: 2, y, width: area.width.saturating_sub(2), height: 1 });
+    }
+
+    // The input.
+    let r = Rect { x: 0, y, width: area.width, height: input_rows + 2 };
+    let border = if s.question.is_some() { dim } else { Style::default().fg(ACCENT) };
+    let block = Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).border_style(border);
+    let inner = Rect { x: r.x + 2, y: r.y + 1, width: r.width.saturating_sub(4), height: input_rows };
+    frame.render_widget(block, r);
+    // Whose conversation this box is writing into, on its top edge. The box itself says "Message @name…"
+    // only while it is empty; once you start typing, the border is the only thing still saying where the
+    // words are going — and sending a line to the wrong agent is not a mistake you can take back.
+    if let Some(seen) = &s.viewing {
+        let label = format!(" {} ", crate::util::clip(&seen.name, 40));
+        let at = r.width.saturating_sub(label.width() as u16 + 2);
+        if at > 10 {
+            frame.buffer_mut().set_string(at, r.y, &label, Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
+        }
+    }
+    hits.input = inner;
+    let layout = input_layout(&s.input, inner_width);
+    let cursor_at = layout[s.cursor.min(s.input.len())];
+    let first_row = cursor_at.0.saturating_sub(input_rows as usize - 1);
+    if s.input.is_empty() {
+        let hint =
+            if let Some(seen) = &s.viewing {
+                // Whatever can be said to it, the way out is the thing to say: this is the only exit.
+                // Anything can be written to now: a member on its board, and anything else by waking it on
+                // its own conversation. Saying it "reports when it is done" was true only while it was
+                // running, and told you not to try exactly when trying would have worked.
+                &format!("Message @{}… · ↑ to main, Enter comes back", seen.name)
+            } else if s.busy && crate::jobs::foreground().is_some() {
+                "Ctrl-B (or Ctrl-X Ctrl-B) puts it in the background · Esc stops it"
+            } else if s.busy && !s.queued.is_empty() { "↑ edits the queued message · Ctrl-X Ctrl-S sends it now · Esc stops the answer" } else if s.busy { "Enter queues a message · Ctrl-X Ctrl-S sends it now · Esc stops it" } else { "Ask anything · / commands · @file · !shell · Shift-Enter new line" };
+        frame.buffer_mut().set_string(inner.x, inner.y, hint, dim);
+    } else {
+        for (i, text) in input_lines(&s.input, inner_width).iter().enumerate().skip(first_row).take(input_rows as usize) {
+            let style = if s.input.first() == Some(&'/') || s.input.first() == Some(&'!') { Style::default().fg(ACCENT) } else { Style::default() };
+            frame.buffer_mut().set_string(inner.x, inner.y + (i - first_row) as u16, text, style);
+        }
+    }
+    // The input box's selection, drawn reversed over the text.
+    if let Some((lo, hi)) = input_selection(s) {
+        let reversed = Style::default().add_modifier(Modifier::REVERSED);
+        for i in lo..hi {
+            let (row, col) = layout[i];
+            if s.input[i] != '\n' && row >= first_row && row < first_row + input_rows as usize {
+                frame.buffer_mut().set_string(inner.x + col as u16, inner.y + (row - first_row) as u16, s.input[i].to_string(), reversed);
+            }
+        }
+    }
+    frame.buffer_mut().set_string(r.x + 1, inner.y, "›", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
+    if s.question.is_none() {
+        frame.set_cursor_position(Position::new(inner.x + cursor_at.1 as u16, inner.y + (cursor_at.0 - first_row) as u16));
+    }
+    y += input_rows + 2;
+
+    // main and the agents working for it, with the selected one marked. /jobs opens the one you pick.
+    //
+    // Two things are marked, because they are two different things: ● is where you *are*, and the highlight is
+    // what Enter would go to. Marking only the cursor meant that after going into an agent the strip said you
+    // were on main while the whole transcript was the agent's.
+    if agents_h > 0 {
+        let viewing = s.viewing.as_ref().map(|v| v.id.clone());
+        let row = |here: bool, cursor: bool, name: &str, doing: &str| {
+            let mark = if here { "● " } else { "○ " };
+            let style = match (here, cursor) {
+                (_, true) => Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD),
+                (true, false) => Style::default().add_modifier(Modifier::BOLD),
+                _ => dim,
+            };
+            let mut spans = vec![Span::styled(mark, Style::default().fg(ACCENT)), Span::styled(format!(" {name} "), style)];
+            if !doing.is_empty() {
+                spans.push(Span::styled(format!("  {doing}"), dim));
+            }
+            Line::from(spans)
+        };
+        let up = above(s);
+        let (up_name, back) = match &up {
+            Some((_, name)) => (format!("↑ {name}"), "Enter goes back up"),
+            None => ("main".to_string(), ""),
+        };
+        frame.render_widget(Paragraph::new(row(viewing.is_none(), s.agent_row == 0, &up_name, back)), Rect { x: 2, y, width: area.width.saturating_sub(2), height: 1 });
+        y += 1;
+        for (i, agent) in running.iter().enumerate() {
+            let line = row(viewing.as_deref() == Some(agent.id.as_str()), s.agent_row == i + 1, &agent.name, &agent.doing);
+            // How long and how much, right-aligned, the way a job listing reads.
+            let spent = format!("{} · {} tok", spell_short(agent.seconds), crate::util::short(agent.tokens));
+            let place = Rect { x: 2, y, width: area.width.saturating_sub(2), height: 1 };
+            frame.render_widget(Paragraph::new(line), place);
+            let at = area.width.saturating_sub(spent.width() as u16 + 2);
+            if at > 24 {
+                frame.buffer_mut().set_string(at, y, &spent, dim);
+            }
             y += 1;
         }
     }
@@ -1552,49 +2026,6 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
         }
         y += choice_h;
     }
-
-    // Messages waiting for the answer to end, and steers waiting for its next step.
-    for (mark, q) in s.steering.iter().map(|q| ("  ↪ ", q)).chain(s.queued.iter().map(|q| ("  ⏳ ", q))).take(3) {
-        let line = Line::from(vec![Span::styled(mark, dim), Span::styled(crate::util::clip(q.lines().next().unwrap_or_default(), 300).to_string(), dim)]);
-        frame.render_widget(Paragraph::new(line), Rect { x: 0, y, width: area.width, height: 1 });
-        y += 1;
-    }
-
-    // The input.
-    let r = Rect { x: 0, y, width: area.width, height: input_rows + 2 };
-    let border = if s.question.is_some() { dim } else { Style::default().fg(ACCENT) };
-    let block = Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).border_style(border);
-    let inner = Rect { x: r.x + 2, y: r.y + 1, width: r.width.saturating_sub(4), height: input_rows };
-    frame.render_widget(block, r);
-    hits.input = inner;
-    let layout = input_layout(&s.input, inner_width);
-    let cursor_at = layout[s.cursor.min(s.input.len())];
-    let first_row = cursor_at.0.saturating_sub(input_rows as usize - 1);
-    if s.input.is_empty() {
-        let hint =
-            if s.busy && !s.queued.is_empty() { "↑ edits the queued message · Ctrl-X Ctrl-S sends it now · Esc stops the answer" } else if s.busy { "Enter queues a message · Ctrl-X Ctrl-S sends it now · Esc stops it" } else { "Ask anything · / commands · @file · !shell · Shift-Enter new line" };
-        frame.buffer_mut().set_string(inner.x, inner.y, hint, dim);
-    } else {
-        for (i, text) in input_lines(&s.input, inner_width).iter().enumerate().skip(first_row).take(input_rows as usize) {
-            let style = if s.input.first() == Some(&'/') || s.input.first() == Some(&'!') { Style::default().fg(ACCENT) } else { Style::default() };
-            frame.buffer_mut().set_string(inner.x, inner.y + (i - first_row) as u16, text, style);
-        }
-    }
-    // The input box's selection, drawn reversed over the text.
-    if let Some((lo, hi)) = input_selection(s) {
-        let reversed = Style::default().add_modifier(Modifier::REVERSED);
-        for i in lo..hi {
-            let (row, col) = layout[i];
-            if s.input[i] != '\n' && row >= first_row && row < first_row + input_rows as usize {
-                frame.buffer_mut().set_string(inner.x + col as u16, inner.y + (row - first_row) as u16, s.input[i].to_string(), reversed);
-            }
-        }
-    }
-    frame.buffer_mut().set_string(r.x + 1, inner.y, "›", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
-    if s.question.is_none() {
-        frame.set_cursor_position(Position::new(inner.x + cursor_at.1 as u16, inner.y + (cursor_at.0 - first_row) as u16));
-    }
-    y += input_rows + 2;
 
     // The status line. The PR# link at its end is underlined, and a click opens the pull request.
     let (spans, at) = status_line(&s.info, area.width);
@@ -1705,6 +2136,9 @@ fn status(info: &Info) -> String {
         parts.push(speed.clone());
     }
     parts.push(info.cwd.clone());
+    if !info.name.is_empty() {
+        parts.push(info.name.clone());
+    }
     if let Some(audit) = audit_line() {
         parts.push(audit);
     }
@@ -1954,6 +2388,73 @@ fn run_now(s: &mut State, text: &str) -> bool {
     true
 }
 
+/// Whether a command wants something typed after it. The help says so: one that takes an argument shows the
+/// placeholder first — `[ID|WORDS]`, `TEXT`, `STATEMENT:` — and one that takes nothing goes straight to prose.
+fn takes_an_argument(help: &str) -> bool {
+    let first = help.split_whitespace().next().unwrap_or_default();
+    first.starts_with('[') || (first.chars().any(|c| c.is_alphabetic()) && first.chars().filter(|c| c.is_alphabetic()).all(|c| c.is_uppercase()))
+}
+
+/// What an agent has said, newest last: true for its own words, false for what was put to it. A swarm member
+/// writes an event log; anything else has a session of its own. Re-read as it works, so looking at a running
+/// agent shows it running rather than a snapshot of when you opened it.
+fn agent_lines(id: &str) -> Vec<(bool, String)> {
+    let mut out = Vec::new();
+    // Whether the last line is a reply still being written. A tool call is also the agent's own line, so
+    // without this the next piece of the reply was appended to it and you read "· grep fooHere is what I
+    // found" — the tool call and the answer run together into nonsense.
+    let mut writing = false;
+    if let Ok(text) = std::fs::read_to_string(crate::registry::log_of(id)) {
+        for line in text.lines() {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+            match v["type"].as_str().unwrap_or_default() {
+                "wake" => {
+                    out.push((false, v["prompt"].as_str().unwrap_or_default().trim().to_string()));
+                    writing = false;
+                }
+                "text" => {
+                    let said = v["text"].as_str().unwrap_or_default();
+                    // A reply arrives in pieces; join them so it reads as one answer.
+                    match out.last_mut() {
+                        Some((true, last)) if writing => last.push_str(said),
+                        _ => {
+                            out.push((true, said.to_string()));
+                            writing = true;
+                        }
+                    }
+                }
+                "tool_start" => {
+                    out.push((
+                        true,
+                        format!("· {} {}", v["name"].as_str().unwrap_or_default(), v["summary"].as_str().unwrap_or_default()),
+                    ));
+                    writing = false;
+                }
+                _ => {}
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(session) = crate::registry::all().into_iter().find(|a| a.id == id).and_then(|a| a.session) {
+            let path = crate::util::bla_home().join("sessions").join(format!("{session}.jsonl"));
+            if let Ok(text) = std::fs::read_to_string(path) {
+                for line in text.lines() {
+                    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+                    let message = &v["message"];
+                    let said = message["content"].as_str().unwrap_or_default().trim();
+                    match message["role"].as_str().unwrap_or_default() {
+                        "user" if !said.is_empty() => out.push((false, said.to_string())),
+                        "assistant" if !said.is_empty() => out.push((true, said.to_string())),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    out.retain(|(_, text)| !text.trim().is_empty());
+    out
+}
+
 fn answer(s: &mut State, a: Approval) {
     if let Some(q) = s.question.take() {
         let _ = q.answer.send(a);
@@ -1978,6 +2479,13 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
             crate::picker::Action::Open(id) => {
                 let _ = send.send(id);
                 s.sessions = None;
+            }
+            // Stopping something needs no model and no turn, so it happens here and the page stays open.
+            crate::picker::Action::Kill(what) => {
+                let said = crate::jobs::stop(&what);
+                if let Some((picker, _)) = &mut s.sessions {
+                    picker.notice(&said);
+                }
             }
         }
         return;
@@ -2089,6 +2597,18 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
         }
     }
     s.input_anchor = None;
+    // Ctrl-X Ctrl-B is the other way to put the running command in the background. Ctrl-B alone is the one
+    // people know, but it is also tmux's prefix key, so inside tmux it never arrives — and a key that silently
+    // does nothing on a perfectly ordinary setup is not a feature. The chord goes through anything.
+    if s.chord_x && ctrl && k.code == KeyCode::Char('b') {
+        s.chord_x = false;
+        if crate::jobs::ask_to_detach() {
+            s.toast("Moving it to the background; it keeps running.");
+        } else {
+            s.toast("Nothing is running to move to the background.");
+        }
+        return;
+    }
     // Ctrl-X Ctrl-S sends now: what is in the box, else the oldest queued message. While an answer is being written
     // it goes in as a steer, which the model reads before its next step.
     if std::mem::take(&mut s.chord_x) && ctrl && k.code == KeyCode::Char('s') {
@@ -2118,7 +2638,7 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
     }
     if ctrl && k.code == KeyCode::Char('x') {
         s.chord_x = true;
-        s.toast("Ctrl-X: Ctrl-S sends now");
+        s.toast("Ctrl-X: Ctrl-S sends now · Ctrl-B backgrounds what is running");
         return;
     }
     let suggestions = s.suggestions();
@@ -2175,16 +2695,43 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
         KeyCode::Enter if shift || alt => insert(s, "\n"),
         KeyCode::Char('j') if ctrl => insert(s, "\n"),
         // Enter on a picked agent opens it: the strip says what is running, and this is how you go and look.
-        KeyCode::Enter if s.input.is_empty() && s.agent_row > 0 && s.agent_row <= s.running.len() => {
-            let wanted = s.running[s.agent_row - 1].0.clone();
-            let views = crate::panel::agent_views(None);
-            let at = views.iter().position(|v| v.name == wanted).unwrap_or(0);
-            let mut panel = crate::picker::Panel::tabbed("Jobs", vec![crate::picker::Tab { name: "Jobs".into(), views }]);
-            panel.sub = at;
-            // Nothing is waiting on an answer: this opens a page to read, and closing it answers nobody.
-            let (send, _) = channel();
-            s.sessions = Some((crate::picker::Dialog::panel(panel), send));
+        // Enter on a picked agent talks to it, rather than opening a page about it. A named member is on the
+        // board, so the message box is filled with the line that posts to it and the cursor left at the end:
+        // say what you want and press Enter. An unnamed agent has no channel — it is doing one job and will
+        // report when it is done — so say so instead of pretending.
+        // Enter on a picked agent goes and looks at it: the transcript becomes its conversation and the box
+        // addresses it. Enter on main comes back. This is a place you are in, not a page you opened.
+        KeyCode::Enter if s.input.is_empty() && s.agent_row > 0 && s.agent_row <= strip(s).len() => {
+            let agent = strip(s)[s.agent_row - 1].clone();
+            // A job is not a conversation to go into; /jobs is where it is read and stopped — and it opens
+            // on that job's own page, not on the list, because you already said which one you meant.
+            if agent.job.is_some() {
+                // By its id, so the page lands on exactly that job with the cursor on it.
+                let _ = lines.send(Some(format!("/jobs {}", agent.id)));
+                return;
+            }
+            s.viewing = Some(Viewed {
+                lines: agent_lines(&agent.id), size: 0,
+                id: agent.id,
+                name: agent.name,
+                member: agent.member,
+                looked: Some(Instant::now()),
+            });
+            s.top = None;
+        }
+        // Enter on the first row goes up one level: to the agent that started the one you are in, or out to
+        // this conversation when that is the top. Walking down a tree and being thrown to the root on the way
+        // back is not how anyone expects to move around one.
+        KeyCode::Enter if s.input.is_empty() && s.agent_row == 0 && s.viewing.is_some() => {
+            match above(s).filter(|(id, _)| !id.is_empty()) {
+                Some((parent, name)) => {
+                    let member = s.tree.iter().find(|(_, _, row)| row.id == parent).is_some_and(|(_, _, row)| row.member);
+                    s.viewing = Some(Viewed { lines: agent_lines(&parent), size: 0, id: parent, name, member, looked: Some(Instant::now()) });
+                }
+                None => s.viewing = None,
+            }
             s.agent_row = 0;
+            s.top = None;
         }
         KeyCode::Enter if s.cursor > 0 && s.input.get(s.cursor - 1) == Some(&'\\') => {
             s.input.remove(s.cursor - 1);
@@ -2192,8 +2739,11 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
             insert(s, "\n");
         }
         KeyCode::Enter | KeyCode::Tab if !suggestions.is_empty() => {
-            let name = s.commands[suggestions[s.suggestion.min(suggestions.len() - 1)]].0.clone();
-            let complete = s.input_text() == format!("/{name}");
+            let picked = &s.commands[suggestions[s.suggestion.min(suggestions.len() - 1)]];
+            let (name, help) = (picked.0.clone(), picked.1.clone());
+            // Picking a command that takes nothing runs it. Filling the box and waiting for a second Enter is
+            // a step that asks nothing: there is no argument left to type.
+            let complete = s.input_text() == format!("/{name}") || (k.code == KeyCode::Enter && !takes_an_argument(&help));
             if complete && k.code == KeyCode::Enter {
                 s.set_input("");
                 if run_now(s, &format!("/{name}")) {
@@ -2218,6 +2768,23 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
             s.set_input("");
             s.browsing = None;
             s.selection = None;
+            // Looking at an agent, what you type goes to that agent rather than to this conversation. A slash
+            // command is still a command: /jobs and the rest have to work from wherever you are standing.
+            if let Some(seen) = s.viewing.clone() {
+                if !text.trim_start().starts_with('/') {
+                    // A member is posted to on the board. Anything else has a mailbox, which is the point of
+                    // a mailbox: it does not need the other end to be listening at this moment. Refusing to
+                    // carry the message at all was the wrong answer — the box in front of you said
+                    // "Message @name…" and then nothing was sent.
+                    if seen.member {
+                        let _ = lines.send(Some(format!("/swarm tell {} {}", seen.name, text.trim())));
+                    } else {
+                        let _ = lines.send(Some(format!("/send {} {}", seen.id, text.trim())));
+                    }
+                    s.top = None;
+                    return;
+                }
+            }
             // /steer is read here, not by the chat loop, which is busy with the answer it steers.
             if let Some(steer) = text.strip_prefix("/steer").filter(|t| t.is_empty() || t.starts_with(char::is_whitespace)) {
                 let steer = steer.trim().to_string();
@@ -2241,6 +2808,16 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
             }
             s.top = None;
             let _ = lines.send(Some(text));
+        }
+        // Ctrl-B: let the command in hand carry on without waiting for it. The turn goes on, the job keeps its
+        // id, and /jobs has it. Esc still stops it outright — stopping and letting go are different wishes and
+        // should not share a key.
+        KeyCode::Char('b') if ctrl => {
+            if crate::jobs::ask_to_detach() {
+                s.toast("Moving it to the background; it keeps running.");
+            } else {
+                s.toast("Nothing is running to move to the background.");
+            }
         }
         KeyCode::Char('o') if ctrl => {
             // Opens or closes every tool output and thought.
@@ -2322,10 +2899,10 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
         // With agents working and nothing typed, the arrows move through the strip under the box: main, then
         // each of them. With anything typed they stay what they were — moving the cursor and browsing history —
         // because taking those away to switch agents would be a bad trade.
-        KeyCode::Down if s.input.is_empty() && !s.running.is_empty() && s.agent_row < s.running.len() => {
+        KeyCode::Down if s.input.is_empty() && s.agent_row < strip(s).len() => {
             s.agent_row += 1;
         }
-        KeyCode::Up if s.input.is_empty() && !s.running.is_empty() && s.agent_row > 0 => {
+        KeyCode::Up if s.input.is_empty() && !strip(s).is_empty() && s.agent_row > 0 => {
             s.agent_row -= 1;
         }
         KeyCode::Up => {
@@ -2471,6 +3048,25 @@ fn pr_click(s: &State, x: u16, y: u16) -> Option<(String, u64)> {
 
 fn mouse(s: &mut State, m: MouseEvent, lines: &Sender<Option<String>>) {
     let (x, y) = (m.column, m.row);
+    // An open page covers the whole screen: the mouse is its own, for scrolling and for selecting.
+    if let Some((picker, send)) = &mut s.sessions {
+        match picker.mouse(m) {
+            crate::picker::Action::Stay => {}
+            crate::picker::Action::Close => s.sessions = None,
+            crate::picker::Action::Open(id) => {
+                let _ = send.send(id);
+                s.sessions = None;
+            }
+            // Stopping something needs no model and no turn, so it happens here and the page stays open.
+            crate::picker::Action::Kill(what) => {
+                let said = crate::jobs::stop(&what);
+                if let Some((picker, _)) = &mut s.sessions {
+                    picker.notice(&said);
+                }
+            }
+        }
+        return;
+    }
     if let (Some(p), Some(rect)) = (s.picker.as_mut(), s.hits.picker) {
         match m.kind {
             MouseEventKind::ScrollUp => p.step(-1),
@@ -2514,6 +3110,12 @@ fn mouse(s: &mut State, m: MouseEvent, lines: &Sender<Option<String>>) {
                 if let Some(&i) = list.get(n) {
                     let name = s.commands[i].0.clone();
                     s.set_input(&format!("/{name} "));
+                }
+                return;
+            }
+            if s.hits.background.is_some_and(|r| inside(r, x, y)) {
+                if crate::jobs::ask_to_detach() {
+                    s.toast("Moving it to the background; it keeps running.");
                 }
                 return;
             }
@@ -2653,6 +3255,19 @@ fn run(state: Arc<Mutex<State>>, lines: Sender<Option<String>>, cancel: Arc<Atom
                 s.toast = None;
                 s.dirty = true;
             }
+            // Mail that arrived goes to the model, but only while this conversation is free: never into the
+            // middle of an answer, a question waiting to be answered, or anything else holding the loop. It
+            // waits here until then rather than being dropped.
+            if !s.delivering.is_empty() && !s.busy && s.question.is_none() && s.choice.is_none() && s.sessions.is_none() {
+                for message in std::mem::take(&mut s.delivering) {
+                    let _ = lines.send(Some(message));
+                }
+                // Written down only now: it has been handed over, so it will not be handed over again.
+                if let Some(me) = crate::registry::self_id() {
+                    crate::registry::mark(&me, s.read_to);
+                }
+                s.changed();
+            }
             // The screen is drawn as changes against what was drawn before. Anything that writes on the terminal behind
             // bla's back (a program run by a command that opens /dev/tty, a terminal that drops the alternate screen)
             // makes those changes land on a screen that is not there: a blank screen with the status line adrift.
@@ -2701,7 +3316,7 @@ fn run(state: Arc<Mutex<State>>, lines: Sender<Option<String>>, cancel: Arc<Atom
             match event::read() {
                 Err(_) => terminal_gone(),
                 Ok(Event::Key(k)) if k.kind != KeyEventKind::Release => key(&mut s, k, &lines, &cancel),
-                Ok(Event::Mouse(m)) if s.sessions.is_none() => mouse(&mut s, m, &lines),
+                Ok(Event::Mouse(m)) => mouse(&mut s, m, &lines),
                 Ok(Event::Paste(text)) => {
                     if let Some((picker, _)) = &mut s.sessions {
                         picker.paste(&text);
@@ -2792,6 +3407,7 @@ mod tests {
     #[test]
     fn the_status_line_counts_and_prices_the_tokens() {
         let info = |input_tokens, output_tokens| Info {
+            name: String::new(),
             model: "deepseek-v4.1-flash-at-hzdr".into(),
             effort: "medium".into(),
             cwd: "~/code".into(),
@@ -2817,6 +3433,7 @@ mod tests {
     #[test]
     fn the_status_line_shows_an_open_pr_as_an_underlined_link() {
         let base = Info {
+            name: String::new(),
             model: "m".into(),
             effort: "medium".into(),
             cwd: "~/code".into(),
@@ -2978,6 +3595,27 @@ mod tests {
         assert_eq!(s.queued, ["and then the tests"]);
     }
 
+    /// Picking a command that takes nothing should run it. The help line says which: an argument shows its
+    /// placeholder first, so anything starting with a bracket or an all-caps word still waits for typing.
+    #[test]
+    fn a_command_that_takes_nothing_runs_when_it_is_picked() {
+        for wants in ["[ID|WORDS]  pick or resume a conversation", "TEXT   tell the model something", "STATEMENT: prove it", "[LEVEL]  choose the effort"] {
+            assert!(takes_an_argument(wants), "{wants:?} needs something typed");
+        }
+        for ready in [
+            "agents and background jobs: what is running",
+            "print how full the model's context window is",
+            "see and change settings",
+            "background jobs and their state",
+            "this list",
+            "",
+        ] {
+            assert!(!takes_an_argument(ready), "{ready:?} takes nothing, so picking it should run it");
+        }
+        // A description that happens to open with a name is still prose, not a placeholder.
+        assert!(!takes_an_argument("Blablador's other models as tools"));
+    }
+
     /// The strip under the box takes the arrows only when nothing is typed. Browsing history and moving the
     /// cursor are worth more than switching agents, so they keep the keys whenever there is any input.
     #[test]
@@ -2986,7 +3624,10 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let press = |s: &mut State, code| key(s, KeyEvent::new(code, KeyModifiers::NONE), &tx, &cancel);
         let mut s = State::empty();
-        s.running = vec![("parser".into(), "grep".into()), ("tests".into(), "cargo test".into())];
+        // Two agents working for this conversation. An empty parent is "started by whoever this process is",
+        // which is what `self_id()` reads as when the tests set no environment.
+        let row = |name: &str, id: &str| Running { name: name.into(), doing: "grep".into(), member: true, id: id.into(), job: None, seconds: 3, tokens: 10 };
+        s.tree = vec![(String::new(), true, row("parser", "member-1")), (String::new(), true, row("tests", "member-2"))];
 
         // Empty box: down walks main → parser → tests, and stops at the end.
         press(&mut s, KeyCode::Down);
@@ -3005,10 +3646,97 @@ mod tests {
         s.set_input("");
 
         // With nothing running there is no strip, so the arrows are the input's as usual.
-        s.running.clear();
+        s.tree.clear();
         s.agent_row = 0;
         press(&mut s, KeyCode::Down);
         assert_eq!(s.agent_row, 0);
+    }
+
+    /// A message shows its opening and folds only the rest, the way a tool's output does: a short one needs
+    /// no click, and a long one must not push the conversation off the screen.
+    #[test]
+    fn a_message_shows_its_opening_and_folds_the_rest() {
+        let short = {
+            let mut i = Item::new(Kind::Message, "one line".to_string());
+            i.title = "Message from session-2".to_string();
+            i.done = true;
+            i
+        };
+        assert!(!short.foldable(), "nothing is hidden, so there is nothing to click");
+        let long = {
+            let mut i = Item::new(Kind::Message, (1..=10).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n"));
+            i.title = "Message from session-2".to_string();
+            i.done = true;
+            i
+        };
+        assert!(long.foldable());
+
+        let text = |item: &Item| render(item, 60, 0).iter().map(|r| r.plain.clone()).collect::<Vec<_>>().join("\n");
+        let folded = text(&long);
+        assert!(folded.contains("Message from session-2"), "who it is from is always shown: {folded}");
+        assert!(folded.contains("line 1") && folded.contains(&format!("line {}", preview())), "the opening is always shown: {folded}");
+        assert!(!folded.contains("line 10"), "the rest is folded away: {folded}");
+        assert!(folded.contains("more lines (click to show)"), "and says so: {folded}");
+
+        let mut opened = long;
+        opened.open = true;
+        let whole = text(&opened);
+        assert!(whole.contains("line 10"), "clicking shows all of it: {whole}");
+        assert!(whole.contains("(click to hide)"));
+    }
+
+    /// What an agent said, read back from its log. A reply arrives in pieces and has to be joined, but a tool
+    /// call is not a piece of the reply — joining text onto it produced "· grep fooHere is what I found",
+    /// which reads as neither one thing nor the other.
+    #[test]
+    fn a_tool_call_and_the_reply_after_it_stay_apart() {
+        let id = format!("viewlines-{}", crate::util::random_hex(6));
+        let log = crate::registry::log_of(&id);
+        std::fs::create_dir_all(log.parent().expect("a folder")).expect("made");
+        let lines = [
+            r#"{"type":"wake","prompt":"find the parser"}"#,
+            r#"{"type":"text","text":"Looking"}"#,
+            r#"{"type":"text","text":" now."}"#,
+            r#"{"type":"tool_start","name":"grep","summary":"foo"}"#,
+            r#"{"type":"text","text":"Here is what"}"#,
+            r#"{"type":"text","text":" I found."}"#,
+        ];
+        std::fs::write(&log, lines.join("\n")).expect("written");
+
+        let said = agent_lines(&id);
+        let text: Vec<&str> = said.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(text, ["find the parser", "Looking now.", "· grep foo", "Here is what I found."], "{text:?}");
+        // What was put to it is marked as not its own, so the two read differently on screen.
+        assert!(!said[0].0 && said[1].0 && said[2].0 && said[3].0);
+        let _ = std::fs::remove_file(log);
+    }
+
+    /// An agent may start agents of its own. The strip shows one level — where you are standing — so a
+    /// grandchild is reachable by walking down, and the first row walks back up one level rather than
+    /// throwing you to the top.
+    #[test]
+    fn the_strip_walks_down_a_tree_and_back_up_one_level() {
+        let mut s = State::empty();
+        let row = |name: &str, id: &str| Running { name: name.into(), doing: String::new(), member: false, id: id.into(), job: None, seconds: 1, tokens: 2 };
+        s.tree = vec![
+            (String::new(), true, row("fixer", "child")),
+            ("child".into(), true, row("reader", "grandchild")),
+        ];
+
+        // At the top: only the child, not the grandchild — the strip says who works for whom.
+        let top: Vec<String> = strip(&s).iter().map(|r| r.name.clone()).collect();
+        assert_eq!(top, ["fixer"], "one level, not the whole tree flattened");
+        assert_eq!(above(&s), None, "nothing above this conversation");
+
+        // Standing inside the child, its own agent is on the strip and the first row goes back to main.
+        s.viewing = Some(Viewed { id: "child".into(), name: "fixer".into(), member: false, lines: Vec::new(), size: 0, looked: None });
+        let inside: Vec<String> = strip(&s).iter().map(|r| r.name.clone()).collect();
+        assert!(inside.contains(&"reader".to_string()), "a grandchild is reachable by walking down: {inside:?}");
+        assert_eq!(above(&s).map(|(id, name)| (id, name)), Some((String::new(), "main".into())));
+
+        // Standing inside the grandchild, up is the child — not the root.
+        s.viewing = Some(Viewed { id: "grandchild".into(), name: "reader".into(), member: false, lines: Vec::new(), size: 0, looked: None });
+        assert_eq!(above(&s), Some(("child".to_string(), "fixer".to_string())), "up one level, not all the way home");
     }
 
     #[test]

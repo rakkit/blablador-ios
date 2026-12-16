@@ -140,7 +140,8 @@ impl Tool for List {
     }
     fn run(&self, _: &Value, _: &ToolCtx) -> ToolOutput {
         let mut lines = Vec::new();
-        for agent in crate::registry::all() {
+        // This session's own agents: another chat's working files are not part of this conversation.
+        for agent in crate::registry::mine() {
             let dir = crate::registry::artifacts_of(&agent.id);
             let Ok(entries) = std::fs::read_dir(&dir) else { continue };
             for entry in entries.flatten() {

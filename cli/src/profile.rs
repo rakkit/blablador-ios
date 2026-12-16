@@ -10,7 +10,13 @@
 
 /// Turned off in every agent, whatever its profile: an agent has nobody to answer a prompt, and these either ask
 /// or reach beyond the job it was given.
-const OFF_IN_EVERY_AGENT: &[&str] = &["swarm", "hermes", "proof", "ask"];
+///
+/// `proof` used to be here, and that quietly broke the thing it was most needed for. `/swarm recipe proof`
+/// raises two provers and a reviewer whose whole job is `lean_check`, `lean_search`, `proof_start` and
+/// `proof_verify` — and every one of them was started with `--no-plugin proof`, so the team was briefed to
+/// prove a theorem with tools it did not have. It is off per profile now, where the reason for it being off
+/// actually applies.
+const OFF_IN_EVERY_AGENT: &[&str] = &["hermes", "ask"];
 
 /// What an agent may do with the memory shared with the apps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,8 +36,13 @@ pub struct Profile {
     /// Plugins turned off on top of `OFF_IN_EVERY_AGENT`.
     pub plugins_off: &'static [&'static str],
     pub memory: Memory,
-    /// Whether the user's hooks run in this agent's process. Off by default: a worker firing the project's
-    /// `SessionStart` hook once per wake-up means the hook runs as many times as there are workers.
+    /// Whether the user's hooks run in this agent's process.
+    ///
+    /// On everywhere now, and the hooks plugin decides *which* ones: the tool hooks run, the session ones do
+    /// not. Turning the lot off per profile was the wrong cut. A `PreToolUse` hook is the user's own guard, so
+    /// one that refuses a command protected the chat and not a single agent it started — the way round an
+    /// awkward hook was to ask an agent to do the thing. What actually needed keeping out was the
+    /// session-level hooks, because those fire once per process and a swarm of eight is eight processes.
     pub hooks: bool,
 }
 
@@ -40,22 +51,44 @@ pub struct Profile {
 pub const EXPLORE: Profile = Profile {
     name: "explore",
     mode: "careful",
-    plugins_off: &["processes", "checkpoints"],
+    plugins_off: &["swarm", "processes", "checkpoints", "proof"],
     memory: Memory::Read,
-    hooks: false,
+    hooks: true,
 };
 
 /// A separate piece of work that edits files.
+/// A separate piece of work that edits files, and that may break its own work up further.
+///
+/// It keeps the swarm plugin, which is how an agent can start agents at all. That is not a board: the plugin
+/// hands out the coordinator's tools only to the conversation at the top, and the `agent` tool only while the
+/// depth cap leaves room below. With the default cap of one there is still no room, so nothing changes until
+/// `maxAgentDepth` is raised deliberately — a tree of agents multiplies requests against one key, and that
+/// has to be the user's decision rather than a default.
 pub const GENERAL: Profile = Profile {
     name: "general",
     mode: "accept-edits",
-    plugins_off: &[],
+    // No proof tools: a fan-out worker has no business locking a statement or recording an attempt against
+    // somebody's proof project. A swarm member does, which is what the proof recipe is.
+    plugins_off: &["proof"],
     memory: Memory::Read,
-    hooks: false,
+    hooks: true,
 };
 
 /// A swarm member. Its mode is chosen when it is added, so the profile leaves it alone.
-pub const MEMBER: Profile = Profile { name: "member", mode: "", plugins_off: &[], memory: Memory::Read, hooks: false };
+///
+/// It keeps the swarm plugin, which is how it gets `board_post`, `board_ask` and `board_verdict` — the plugin
+/// hands out the *member's* tools when `BLA_SWARM_BOARD` is set and the coordinator's only when it is not, so
+/// keeping it on cannot let a member raise a team. Turning it off for everyone left members unable to say
+/// anything: both of a pair reported through the answer their supervisor posted for them, and one of them spent
+/// its turn explaining that it had no board to post to.
+/// It keeps the proof tools, because `/swarm recipe proof` is a team of provers: a prover without `lean_check`
+/// is a worker briefed to do a job with none of the tools for it.
+pub const MEMBER: Profile = Profile { name: "member", mode: "", plugins_off: &[], memory: Memory::Read, hooks: true };
+
+/// The profile of this name, for starting an agent again as it was.
+pub fn by_name(name: &str) -> Option<Profile> {
+    [EXPLORE, GENERAL, MEMBER].into_iter().find(|p| p.name == name)
+}
 
 impl Profile {
     /// Every plugin this agent must not have.
@@ -115,14 +148,30 @@ pub fn may_write_memory() -> bool {
 mod tests {
     use super::*;
 
-    /// The hole this closes. A `task` child was denied `agents`, so it could not call `task` again — but it
-    /// still got the swarm coordinator tools and could start a team of its own instead.
+    /// Who may run a board, and who may only be on one.
+    ///
+    /// Turning the whole plugin off per profile was a blunt way of saying "not the coordinator's tools", and
+    /// it also took away the one tool an agent needs to break its own work up. The plugin decides instead,
+    /// from where the agent sits: the coordinator's tools go to the conversation at the top, the member set
+    /// to an agent on a board, and `agent` itself only while the depth cap leaves room below. A read-only
+    /// scout keeps the plugin off outright: parallel lookers are the thing it is for, and one that quietly
+    /// raises a team of its own is not that.
     #[test]
-    fn no_agent_can_raise_a_team_of_its_own() {
-        for profile in [EXPLORE, GENERAL, MEMBER] {
-            let off = profile.off();
-            assert!(off.contains(&"swarm"), "{} may still start agents of its own", profile.name);
-        }
+    fn a_scout_cannot_raise_a_team_and_a_member_keeps_its_board() {
+        assert!(EXPLORE.off().contains(&"swarm"), "a read-only scout does not start agents");
+        assert!(!GENERAL.off().contains(&"swarm"), "work that can be broken up further needs the agent tool");
+        assert!(!MEMBER.off().contains(&"swarm"), "a member with no swarm plugin cannot post to its own board");
+    }
+
+    /// The proof recipe is a team of provers, so a member has to have the prover's tools. They were turned off
+    /// in every agent, which left `/swarm recipe proof` briefing two provers and a reviewer to use
+    /// `lean_check`, `proof_start` and `proof_verify` — none of which they had.
+    #[test]
+    fn a_swarm_member_keeps_the_tools_the_proof_recipe_briefs_it_to_use() {
+        assert!(!MEMBER.off().contains(&"proof"), "the proof recipe's provers and reviewer are members");
+        // A fan-out worker is not on a proof team and has no business locking somebody's statement.
+        assert!(EXPLORE.off().contains(&"proof"));
+        assert!(GENERAL.off().contains(&"proof"));
     }
 
     /// An agent has nobody to ask: its stdin is closed. Offering it the tool would hang a worker on a question
@@ -142,12 +191,17 @@ mod tests {
         assert!(EXPLORE.env().iter().any(|(k, v)| *k == ENV_MEMORY_READONLY && v == "1"));
     }
 
-    /// Hooks are the user's, and they run once per process. Eight members would run them eight times.
+    /// A `PreToolUse` hook is the user's guard, so it has to hold inside an agent too: with hooks switched off
+    /// per profile, the way around a hook that refused a command was to ask an agent to run it. Which hooks
+    /// fire is the hooks plugin's decision — tool ones everywhere, session ones only in the conversation —
+    /// and the profile's job is only to leave the plugin there to make it.
     #[test]
-    fn hooks_do_not_run_inside_an_agent_unless_asked_for() {
-        assert!(EXPLORE.off().contains(&"hooks"));
-        let with_hooks = Profile { hooks: true, ..EXPLORE };
-        assert!(!with_hooks.off().contains(&"hooks"));
+    fn an_agent_is_not_a_way_round_the_users_hooks() {
+        for profile in [EXPLORE, GENERAL, MEMBER] {
+            assert!(!profile.off().contains(&"hooks"), "{} would not run the user's tool hooks", profile.name);
+        }
+        let without = Profile { hooks: false, ..EXPLORE };
+        assert!(without.off().contains(&"hooks"));
     }
 
     /// An explore agent has to be able to grep; plan mode refuses every command, so careful is the mode.

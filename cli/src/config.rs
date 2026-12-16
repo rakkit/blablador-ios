@@ -64,6 +64,10 @@ pub struct Settings {
     /// How far agents may nest. 1 lets this conversation start agents; 2 would let those start their own. The
     /// default keeps it flat, because a tree of agents multiplies requests against one key.
     pub max_agent_depth: usize,
+    /// How many lines of something long are shown before the rest is folded away: a tool's output, an agent's
+    /// answer, a message from another session. Three keeps a conversation readable; raise it when you would
+    /// rather see more without clicking. `previewLines` in settings.json.
+    pub preview_lines: usize,
     /// What to do when a model switch leaves the conversation too big for the new model's window:
     /// `trunc` drops the oldest messages, `compact` summarises them into one. Both say what they did. A Blablador alias can
     /// move to a model with a much smaller window, so this can happen without switching models at all.
@@ -91,6 +95,7 @@ impl Default for Settings {
             model: DEFAULT_MODEL.into(),
             max_agents: 8,
             max_agent_depth: 1,
+            preview_lines: 3,
             provider: "openai".into(),
             effort: None,
             max_steps: 600,

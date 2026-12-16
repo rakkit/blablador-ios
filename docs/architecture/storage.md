@@ -85,6 +85,26 @@ deleted session keeps its totals and so compaction, which rewrites a session, ne
 endpoint's own `prompt_tokens`, because bla ships no tokeniser and a fixed ratio is wrong for any language
 but English. Neither leaves the machine, and deleting either only loses history, never a conversation.
 
+## Agents, mailboxes and jobs
+
+An agent **is** a conversation, so it has no separate transcript: its session file is the one above, named by the
+same id. What `BLA_HOME/agents/` adds is everything *about* it.
+
+| Path | What it holds |
+| --- | --- |
+| `agents/<root>/index.jsonl` | [The registry](../../cli/src/registry.rs): one append-only line per agent per state change, last line for an id wins. Filed per **tree**, under the id of the conversation at its head, so one conversation's agents cannot be seen from another; `registry::all` unions every tree and is the only reader that does. A pre-tree `agents/index.jsonl` is still read. |
+| `agents/<id>/events.jsonl` | The JSON events of a child agent's run, which is what its page replays. |
+| `agents/<id>/inbox.jsonl` | Its mailbox. [Messages](../../cli/src/plugins/messages.rs) are appended by whoever sends one, including the completion of a job or an agent it started; `inbox.read` beside it is the byte cursor, so a restart does not replay what was already delivered and a torn last line is not half-read. |
+| `agents/<id>/artifacts/` | [Results too long to say](../../cli/docs/plugins.md#results-too-long-to-say). Writing is narrow, reading is broad. |
+| `jobs/<root>-<when>-<hex>.log` | A background command's output, written by the child **straight to the file** rather than through a pipe, so a job the user asked to keep carries on after bla exits instead of dying of SIGPIPE when the reader goes. Named per tree and second with a random tail, so two jobs cannot report each other's output. |
+| `left-running.jsonl` | What an earlier session was asked to leave running, so the next one in that folder can say so. A record only — those processes belong to no session now. |
+| `swarms/<id>/` | A swarm's board, per-member logs and state, read live by [swarm_view.rs](../../cli/src/swarm_view.rs). |
+| `pace.jsonl` | Every rate-limit refusal on this key, so agents sharing it hold off together instead of each spending a request to be refused the same way. |
+
+Deleting any of these loses history, never a conversation. An agent's own id appears in `BLA_AGENT` and its tree's
+in `BLA_ROOT`; both are **stripped** from any other process bla starts, so a nested `bla` cannot write to its
+parent's transcript.
+
 ## Memory and search
 
 The [CLI memory plugin](../../cli/src/plugins/memory.rs) first looks for the native app on Mac. When found, it

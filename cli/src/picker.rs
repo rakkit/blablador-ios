@@ -31,7 +31,17 @@ const TEXT_LIMIT: usize = 40_000;
 fn entries(project: Option<&Path>) -> Vec<Entry> {
     let mut out = Vec::new();
     let mut local_count = 0;
+    // Resuming is the door into a tree, not a way to land inside a branch of one. An agent somebody started
+    // has a conversation like any other — that is what lets you go into it and talk to it — but you reach it
+    // *through* the conversation that started it, from the strip or from /jobs, where its parent, its brief
+    // and what it was doing are all still there. On its own in this list it would be a chat with no beginning,
+    // and twenty of them would bury the conversations the user actually had.
+    let started_by_someone: std::collections::HashSet<String> =
+        crate::registry::all().into_iter().filter(|a| a.parent.is_some()).map(|a| a.id).collect();
     for (index, s) in Session::list().into_iter().enumerate() {
+        if started_by_someone.contains(&s.id) {
+            continue;
+        }
         let local = project.is_some_and(|p| project_of(Path::new(&s.cwd)) == p);
         // Keep recent project sessions even when other projects fill the global list.
         if index >= 400 && (!local || local_count >= 400) {
@@ -148,7 +158,19 @@ pub struct Dialog {
     panel: Option<Panel>,
     /// Rolled when the panel opens, so the mascot is a different colour each time.
     logo_color: ratatui::style::Color,
+    /// What the last draw put on screen, line by line, as plain text. A full-screen page swallows the
+    /// terminal's own selection, so the page has to do the selecting itself — and it can only do that
+    /// against what it actually drew.
+    drawn: Vec<String>,
+    /// A drag, from where it started to where it is now, as (row, column) into `drawn`.
+    selection: Option<(Spot, Spot)>,
+    dragging: bool,
+    /// Where the page was drawn, so a drag outside it is not a selection.
+    area: ratatui::layout::Rect,
 }
+
+/// A place in the drawn page: which line, and how far along it.
+pub type Spot = (usize, usize);
 
 pub type Sections = Vec<(String, Vec<Row>)>;
 
@@ -157,11 +179,18 @@ pub type Sections = Vec<(String, Vec<Row>)>;
 pub struct View {
     pub name: String,
     pub periods: Vec<Sections>,
+    /// What Enter on this view opens, if anything. A page of agents is a way to reach them, not only to read
+    /// about them: this carries the one being looked at back to whoever opened the page.
+    pub opens: Option<String>,
+    /// What `k` on this view stops. Anything that runs can be stopped from the page that shows it running —
+    /// otherwise the only way to end a job is to ask the model to do it, which is no use when the thing that
+    /// is stuck is the model's own work.
+    pub kills: Option<String>,
 }
 
 impl View {
     pub fn plain(sections: Sections) -> View {
-        View { name: String::new(), periods: vec![sections] }
+        View { name: String::new(), periods: vec![sections], opens: None, kills: None }
     }
 }
 
@@ -230,7 +259,56 @@ impl Panel {
     }
 
     pub fn tabbed(title: &str, tabs: Vec<Tab>) -> Panel {
-        Panel { title: title.into(), tabs, tab: 0, sub: 0, period: 0, selected: 0, scroll: 0, choosing: None, focus: Focus::Tabs, notice: String::new() }
+        // The arrows start on the row that is actually there to be operated. A page with one tab draws no tab
+        // bar, so leaving focus on it means the first ←→ does nothing at all and the page looks dead — which
+        // is how /jobs opened: on a row of pages nobody could reach.
+        let focus = if tabs.len() < 2 && tabs.first().is_some_and(|t| t.views.len() > 1) { Focus::Views } else { Focus::Tabs };
+        Panel { title: title.into(), tabs, tab: 0, sub: 0, period: 0, selected: 0, scroll: 0, choosing: None, focus, notice: String::new() }
+    }
+
+    /// Opens on the page with this name, wherever it is, so stepping into something from elsewhere lands on
+    /// it rather than on a list to search. An empty or unknown name changes nothing.
+    pub fn showing(mut self, name: &str) -> Panel {
+        let name = name.trim();
+        if name.is_empty() {
+            return self;
+        }
+        // An entry first, and by its id: that is what "take me to this one" means on a page that is a list,
+        // and the cursor lands on it rather than at the top of a page it happens to be on.
+        for (tab, page) in self.tabs.iter().enumerate() {
+            for (sub, view) in page.views.iter().enumerate() {
+                let entries: Vec<&str> = view
+                    .periods
+                    .first()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|(_, rows)| rows)
+                    .filter_map(|r| match r {
+                        Row::Entry { id, .. } => Some(id.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                if let Some(at) = entries.iter().position(|id| *id == name) {
+                    self.tab = tab;
+                    self.sub = sub;
+                    self.selected = at;
+                    self.focus = Focus::Body;
+                    return self;
+                }
+            }
+            if let Some(sub) = page.views.iter().position(|v| v.name.eq_ignore_ascii_case(name)) {
+                self.tab = tab;
+                self.sub = sub;
+                self.focus = Focus::Views;
+                return self;
+            }
+        }
+        // A whole page by name, for a caller that means the page rather than one thing on it.
+        if let Some(tab) = self.tabs.iter().position(|t| t.name.eq_ignore_ascii_case(name)) {
+            self.tab = tab;
+            self.focus = Focus::Body;
+        }
+        self
     }
 
     /// Opens on the named tab, so `/config` and `/stats` land where the user asked.
@@ -276,7 +354,7 @@ impl Panel {
         if self.periodic() {
             out.push(Focus::Dates);
         }
-        if !self.settings().is_empty() {
+        if self.in_body_count() > 0 {
             out.push(Focus::Body);
         }
         out
@@ -304,6 +382,27 @@ impl Panel {
             .unwrap_or_else(|| EMPTY.get_or_init(Vec::new))
     }
 
+    /// The entries of the page being shown, in order. What the arrows move through when there are any.
+    pub fn entries(&self) -> Vec<(&str, &str)> {
+        self.current().iter().flat_map(|(_, rows)| rows).filter_map(|r| match r {
+            Row::Entry { id, label, .. } => Some((id.as_str(), label.as_str())),
+            _ => None,
+        }).collect()
+    }
+
+    /// What the arrows act on in the body: the entries if there are any, else the settings.
+    fn in_body_count(&self) -> usize {
+        match self.entries().len() {
+            0 => self.settings().len(),
+            n => n,
+        }
+    }
+
+    /// The entry the cursor is on.
+    pub fn picked(&self) -> Option<String> {
+        self.entries().get(self.selected).map(|(id, _)| id.to_string())
+    }
+
     fn settings(&self) -> Vec<&Setting> {
         self.current().iter().flat_map(|(_, rows)| rows).filter_map(|r| match r {
             Row::Set(s) => Some(s),
@@ -326,6 +425,14 @@ impl Panel {
                     Row::Pair(label, value) => out += &format!("\n  {label:<13} {value}"),
                     Row::Note(text) => out += &format!("\n  {text}"),
                     Row::Set(s) => out += &format!("\n  {:<13} {}", s.label, s.value),
+                    // Copied in full: the page shows one entry's detail at a time to fit, but a copy is for
+                    // pasting somewhere else, where there is room.
+                    Row::Entry { label, detail, .. } => {
+                        out += &format!("\n  {label}");
+                        for line in detail {
+                            out += &format!("\n      {line}");
+                        }
+                    }
                     Row::Grid(pairs) => {
                         for (label, value) in pairs {
                             out += &format!("\n  {label}: {value}");
@@ -411,6 +518,34 @@ fn a_colour() -> ratatui::style::Color {
     LOGO_COLORS[n % LOGO_COLORS.len()]
 }
 
+/// Draws a page and gives back its plain text, line by line, with any selection shown in reverse.
+///
+/// A full-screen page takes the mouse away from the terminal, so the terminal can no longer select
+/// anything on it. The page therefore does its own selecting, the same way the conversation does: the
+/// drag marks the cells, and the text comes from what was drawn rather than from the data behind it —
+/// what is copied is then exactly what was on screen.
+fn render_page(frame: &mut ratatui::Frame, area: ratatui::layout::Rect, lines: Vec<ratatui::text::Line<'static>>, selection: Option<(Spot, Spot)>) -> Vec<String> {
+    use ratatui::layout::Position;
+    use ratatui::style::{Modifier, Style};
+    let drawn: Vec<String> = lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
+    frame.render_widget(ratatui::widgets::Paragraph::new(lines), area);
+    if let Some((a, b)) = selection.map(|(a, b)| if a <= b { (a, b) } else { (b, a) }) {
+        for row in a.0..=b.0 {
+            if row >= area.height as usize {
+                break;
+            }
+            let from = if row == a.0 { a.1 } else { 0 };
+            let to = if row == b.0 { b.1 } else { area.width as usize };
+            for x in from..to.min(area.width as usize) {
+                if let Some(cell) = frame.buffer_mut().cell_mut(Position::new(area.x + x as u16, area.y + row as u16)) {
+                    cell.set_style(Style::default().add_modifier(Modifier::REVERSED));
+                }
+            }
+        }
+    }
+    drawn
+}
+
 /// One row of tabs, the chosen one picked out.
 fn tab_bar(names: &[&str], chosen: usize, width: usize, focused: bool) -> ratatui::text::Line<'static> {
     use ratatui::style::{Color, Modifier, Style};
@@ -468,6 +603,21 @@ pub fn body_lines(panel: &Panel, width: usize, roomy: bool, logo: Option<(usize,
                 Row::Grid(pairs) => body.extend(grid_lines(pairs, avail)),
                 Row::Heatmap(per_day) => body.extend(heatmap_lines(per_day, avail)),
                 Row::Series { title, series, ends } => body.extend(series_lines(title, series, ends, avail)),
+                Row::Entry { label, detail, .. } => {
+                    let here = settable;
+                    settable += 1;
+                    let on = here == panel.selected && panel.focus.in_body();
+                    let marker = if on { "❯ " } else { "  " };
+                    let style = if on { Style::default().fg(Color::Black).bg(a_colour()).add_modifier(Modifier::BOLD) } else { Style::default() };
+                    body.push(Line::from(vec![Span::styled(format!(" {marker}"), dim), Span::styled(clip(&plain(label), avail.saturating_sub(4)), style)]));
+                    // Only the one you are on explains itself; the rest stay one line each, so a long list
+                    // still fits and still reads.
+                    if on {
+                        for line in detail {
+                            body.extend(wrap(&plain(line), avail.saturating_sub(6)).into_iter().map(|part| Line::styled(format!("      {part}"), dim)));
+                        }
+                    }
+                }
                 Row::Set(setting) => {
                     let here = settable;
                     settable += 1;
@@ -548,7 +698,7 @@ fn slider_lines(setting: &Setting, choice: usize, width: usize) -> Vec<ratatui::
 }
 
 /// Breaks text into lines no wider than `width`, on spaces.
-fn wrap(text: &str, width: usize) -> Vec<String> {
+pub fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut line = String::new();
     for word in text.split_whitespace() {
@@ -751,14 +901,24 @@ fn series_lines(title: &str, series: &[(String, Vec<u64>)], ends: &[String], wid
         let pad = room.saturating_sub(first.chars().count() + last.chars().count());
         lines.push(Line::styled(format!("   {:>gutter$}  {first}{}{last}", "", " ".repeat(pad)), dim));
     }
-    // The key, on as many lines as it takes.
+    // The key, on as many lines as it takes. It was one line however many names there were, so a long name
+    // pushed the later ones off the edge and left their lines on the chart with nothing to say whose they were.
     let mut spans = vec![Span::raw("   ")];
+    let mut used = 3;
     for (i, (model, _)) in series.iter().enumerate() {
-        if i > 0 {
+        let name = clip(&plain(model), width.saturating_sub(5).max(8));
+        let need = 2 + name.chars().count();
+        if used > 3 && used + 3 + need > width {
+            lines.push(Line::from(std::mem::replace(&mut spans, vec![Span::raw("   ")])));
+            used = 3;
+        }
+        if used > 3 {
             spans.push(Span::styled(" · ", dim));
+            used += 3;
         }
         spans.push(Span::styled("● ", Style::default().fg(SERIES_COLORS[i % SERIES_COLORS.len()])));
-        spans.push(Span::raw(model.clone()));
+        spans.push(Span::raw(name));
+        used += need;
     }
     lines.push(Line::from(spans));
     lines
@@ -769,20 +929,26 @@ fn grid_lines(pairs: &[(String, String)], width: usize) -> Vec<ratatui::text::Li
     use ratatui::style::{Color, Style};
     use ratatui::text::{Line, Span};
     let dim = Style::default().fg(Color::DarkGray);
-    let label_room = pairs.iter().map(|(l, _)| l.chars().count()).max().unwrap_or(0).min(20) + 2;
+    let room = width.saturating_sub(4);
     let value_room = pairs.iter().map(|(_, v)| v.chars().count()).max().unwrap_or(0);
+    // A label gets twenty columns, or what its value leaves when that is more, and never more than half the
+    // line: a model's name is the label on the Models page, and one left to run on pushed every figure off
+    // the right edge, where the only way to read them was a wider terminal.
+    let label_cap = room.saturating_sub(value_room + 5).clamp(20, (room / 2).max(20));
+    let label_room = pairs.iter().map(|(l, _)| l.chars().count()).max().unwrap_or(0).min(label_cap) + 2;
     // Two columns only when both fit whole. Squeezing them in and cutting the ends with an ellipsis
     // loses the numbers, which are the only reason the page exists.
-    let room = width.saturating_sub(4);
     let wanted = label_room + value_room + 3;
     let columns = if room >= wanted * 2 { 2 } else { 1 };
     let cell = room / columns;
+    // A page narrower than its own labels has no room left for values; that is a cramped page, not a crash.
+    let value_cell = cell.saturating_sub(label_room);
     let mut lines = Vec::new();
     for row in pairs.chunks(columns) {
         let mut spans = vec![Span::raw("   ")];
         for (label, value) in row {
-            spans.push(Span::styled(format!("{:<label_room$}", format!("{label}:")), dim));
-            spans.push(Span::raw(format!("{:<width$}", clip(value, cell - label_room), width = cell - label_room)));
+            spans.push(Span::styled(format!("{:<label_room$}", format!("{}:", clip(label, label_room - 2))), dim));
+            spans.push(Span::raw(format!("{:<value_cell$}", clip(value, value_cell))));
         }
         lines.push(Line::from(spans));
     }
@@ -802,6 +968,19 @@ pub enum Row {
     Series { title: String, series: Vec<(String, Vec<u64>)>, ends: Vec<String> },
     /// The context window drawn as a grid, one cell per hundredth, with a legend.
     Blocks(Blocks),
+    /// One of a list you move through with the arrows: a job, an agent, anything there may be many of.
+    ///
+    /// A list, not a row of pages. Pages across the top work for a handful of fixed things and fall apart
+    /// the moment there can be hundreds: the row runs off the screen and the ones past the edge cannot be
+    /// reached at all. Moving down a column always works, however long it is, and only the one you are on
+    /// needs to show its detail.
+    Entry {
+        /// What picking it means, for whoever opened the page: `job:7`, `agent:…`.
+        id: String,
+        label: String,
+        /// Shown under it while it is the one selected.
+        detail: Vec<String>,
+    },
 }
 
 /// What a slice of the context window is, which decides its colour and its place in the key.
@@ -889,6 +1068,8 @@ pub enum Action {
     Stay,
     Close,
     Open(String),
+    /// Stop what this view is about, whatever kind of thing it is.
+    Kill(String),
 }
 
 impl Dialog {
@@ -933,12 +1114,13 @@ impl Dialog {
         use ratatui::text::{Line, Span};
         use ratatui::widgets::Paragraph;
         let area = frame.area();
+        self.area = area;
         let (height, width) = (area.height as usize, area.width as usize);
         let bold = Style::default().add_modifier(Modifier::BOLD);
         let accent = Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD);
         let dim = Style::default().fg(Color::DarkGray);
         let rule = Line::styled("─".repeat(width), dim);
-        if let Some(panel) = &self.panel {
+        let page = if let Some(panel) = &self.panel {
             let logo = crate::tui::SMALL_LOGO;
             let logo_width = logo[0].chars().count();
             // The mascot sits top right when there is room, and the first rows give way to it.
@@ -976,7 +1158,7 @@ impl Dialog {
             lines.extend(body.into_iter().skip(scroll).take(room));
             lines.truncate(height.saturating_sub(2));
             lines.resize(height.saturating_sub(2), Line::default());
-            lines.push(rule);
+            lines.push(rule.clone());
             // The footer says what the arrows do *here*, because that changes with the level.
             let mut keys: Vec<(&str, &str)> = Vec::new();
             let has_settings = !panel.settings().is_empty();
@@ -987,7 +1169,14 @@ impl Dialog {
                     keys.push(("Esc", "Cancel"));
                 }
                 Focus::Body => {
-                    keys.push(("↑↓", if has_settings { "Move" } else { "Scroll" }));
+                    let listed = !panel.entries().is_empty();
+                    if listed || panel.tabs.get(panel.tab).and_then(|t| t.views.get(panel.sub)).is_some_and(|v| v.kills.is_some()) {
+                        keys.push(("k", "Stop"));
+                    }
+                    if listed {
+                        keys.push(("Enter", "Go to"));
+                    }
+                    keys.push(("↑↓", if has_settings || listed { "Move" } else { "Scroll" }));
                     if has_settings {
                         keys.push(("→", "Change"));
                     }
@@ -1002,6 +1191,9 @@ impl Dialog {
                 Focus::Views => {
                     keys.push(("←→", "View"));
                     keys.push(("↑↓", "Move"));
+                    if panel.tabs.get(panel.tab).and_then(|t| t.views.get(panel.sub)).is_some_and(|v| v.kills.is_some()) {
+                        keys.push(("k", "Stop"));
+                    }
                 }
                 Focus::Dates => {
                     keys.push(("←→", "Period"));
@@ -1009,7 +1201,7 @@ impl Dialog {
                 }
             }
             if panel.focus != Focus::Options {
-                keys.push(("Ctrl+S", "Copy"));
+                keys.push(("y", "Copy"));
             }
             if panel.focus != Focus::Options {
                 if panel.tabs.get(panel.tab).is_some_and(|t| t.views.len() > 1) && panel.focus != Focus::Views {
@@ -1025,13 +1217,19 @@ impl Dialog {
             } else {
                 lines.push(Line::styled(format!(" {}", panel.notice), Style::default().fg(Color::Green)));
             }
-            frame.render_widget(Paragraph::new(lines), area);
+            let drawn = render_page(frame, area, lines, self.selection);
             if show_logo {
                 // A different colour each time it is opened: the mascot has no job but to be looked at.
                 let picture: Vec<Line> = logo.iter().map(|l| Line::styled(*l, Style::default().fg(self.logo_color))).collect();
                 let place = ratatui::layout::Rect { x: area.x + (width - logo_width - 2) as u16, y: area.y, width: logo_width as u16, height: logo.len() as u16 };
                 frame.render_widget(Paragraph::new(picture), place);
             }
+            Some(drawn)
+        } else {
+            None
+        };
+        if let Some(drawn) = page {
+            self.drawn = drawn;
             return;
         }
         // Title, meta and a blank line per entry; tight terminals drop the blank line, then the meta.
@@ -1050,7 +1248,7 @@ impl Dialog {
                 Line::default(),
                 hints(&[("Enter", "Save"), ("Ctrl+U", "Clear"), ("Esc", "Cancel")]),
             ];
-            frame.render_widget(Paragraph::new(lines), area);
+            self.drawn = render_page(frame, area, lines, self.selection);
             return;
         }
 
@@ -1131,7 +1329,97 @@ impl Dialog {
             line.spans.push(Span::styled(position, dim));
             lines.push(line);
         }
-        frame.render_widget(Paragraph::new(lines), area);
+        self.drawn = render_page(frame, area, lines, self.selection);
+    }
+
+    /// The mouse on an open page: the wheel scrolls, and a drag selects and copies.
+    ///
+    /// Copying is on the button coming up, as it is in the conversation — what the mouse selects is on the
+    /// clipboard without a key to press afterwards.
+    pub fn mouse(&mut self, m: event::MouseEvent) -> Action {
+        use event::{MouseButton, MouseEventKind};
+        let spot = |d: &Self, x: u16, y: u16| -> Spot {
+            let row = y.saturating_sub(d.area.y) as usize;
+            let col = x.saturating_sub(d.area.x) as usize;
+            (row.min(d.drawn.len().saturating_sub(1)), col)
+        };
+        match m.kind {
+            MouseEventKind::ScrollUp => self.scroll_by(-3),
+            MouseEventKind::ScrollDown => self.scroll_by(3),
+            MouseEventKind::Down(MouseButton::Left) => {
+                let at = spot(self, m.column, m.row);
+                self.selection = Some((at, at));
+                self.dragging = true;
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.dragging => {
+                // Past the bottom or top edge the page follows, so a selection can run longer than the screen.
+                if m.row <= self.area.y {
+                    self.scroll_by(-1);
+                } else if m.row + 1 >= self.area.y + self.area.height {
+                    self.scroll_by(1);
+                }
+                let at = spot(self, m.column, m.row);
+                if let Some(sel) = self.selection.as_mut() {
+                    sel.1 = at;
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) if self.dragging => {
+                self.dragging = false;
+                let text = self.selected_text();
+                if text.trim().is_empty() {
+                    // A click, not a drag: nothing to copy, and the marks go away.
+                    self.selection = None;
+                } else {
+                    crate::tui::copy(&text);
+                    let n = text.lines().count();
+                    let said = if n == 1 { "Copied.".to_string() } else { format!("Copied {n} lines.") };
+                    match &mut self.panel {
+                        Some(panel) => panel.notice = said,
+                        None => self.notice = said,
+                    }
+                }
+            }
+            _ => {}
+        }
+        Action::Stay
+    }
+
+    /// The marked text, row by row, from what was drawn.
+    fn selected_text(&self) -> String {
+        let Some((a, b)) = self.selection.map(|(a, b)| if a <= b { (a, b) } else { (b, a) }) else {
+            return String::new();
+        };
+        let mut out = String::new();
+        for row in a.0..=b.0.min(self.drawn.len().saturating_sub(1)) {
+            let chars: Vec<char> = self.drawn[row].chars().collect();
+            let from = if row == a.0 { a.1 } else { 0 };
+            let to = if row == b.0 { b.1 } else { chars.len() };
+            if from < chars.len() {
+                out.extend(&chars[from.min(chars.len())..to.min(chars.len())]);
+            }
+            if row < b.0 {
+                out.push('\n');
+            }
+        }
+        out.trim_end().to_string()
+    }
+
+    /// The wheel, wherever it lands: the panel's body, or the list.
+    fn scroll_by(&mut self, by: isize) {
+        if let Some(panel) = &mut self.panel {
+            panel.scroll = (panel.scroll as isize + by).max(0) as usize;
+            return;
+        }
+        let most = self.matches().len().saturating_sub(1);
+        self.selected = (self.selected as isize + by).clamp(0, most as isize) as usize;
+    }
+
+    /// Says something on the page without closing it.
+    pub fn notice(&mut self, said: &str) {
+        match &mut self.panel {
+            Some(panel) => panel.notice = said.to_string(),
+            None => self.notice = said.to_string(),
+        }
     }
 
     pub fn paste(&mut self, text: &str) {
@@ -1152,7 +1440,7 @@ impl Dialog {
     fn panel_key(&mut self, key: event::KeyEvent, ctrl: bool) -> Action {
         let Some(panel) = &mut self.panel else { return Action::Stay };
         panel.notice.clear();
-        let settings = panel.settings().len();
+        let settings = panel.in_body_count();
         let subs = panel.tabs.get(panel.tab).map(|t| t.views.len()).unwrap_or(1);
         let go_to_tab = |panel: &mut Panel, want: usize| {
             panel.tab = want % panel.tabs.len().max(1);
@@ -1164,11 +1452,45 @@ impl Dialog {
         // Shortcuts that work at any level: they name what they do, so they cannot be ambiguous.
         match key.code {
             KeyCode::Char('c') if ctrl => return Action::Close,
-            // A panel of numbers is worth nothing if they cannot be pasted into a message or an issue.
+            // A panel of numbers is worth nothing if they cannot be pasted into a message or an issue. The
+            // mouse copies what it selects (see `mouse`); these copy the whole page at once. Ctrl+S is XOFF in
+            // a terminal that still has flow control on, where it never reaches us at all, so plain `y` too.
             KeyCode::Char('s') if ctrl => {
                 crate::tui::copy(&panel.text());
                 panel.notice = "This page copied to the clipboard.".into();
                 return Action::Stay;
+            }
+            // Stop what is being looked at. On the row of pages, because that is where you pick which one.
+            // Ctrl-D as well as `k`: `k` matches `y` for copy, and Ctrl-D is what the session list already
+            // uses for "get rid of this one", so neither is a new idea to learn.
+            KeyCode::Char('k') | KeyCode::Char('d') if panel.focus == Focus::Views || panel.focus == Focus::Body => {
+                // The one under the cursor, when the page is a list of them.
+                if panel.focus == Focus::Body && !panel.entries().is_empty() {
+                    return match panel.picked() {
+                        Some(id) => Action::Kill(id),
+                        None => Action::Stay,
+                    };
+                }
+                match panel.tabs.get(panel.tab).and_then(|t| t.views.get(panel.sub)).and_then(|v| v.kills.clone()) {
+                    Some(what) => return Action::Kill(what),
+                    None => {
+                        panel.notice = "Nothing here to stop.".into();
+                        return Action::Stay;
+                    }
+                }
+            }
+            KeyCode::Char('y') if panel.focus != Focus::Options => {
+                crate::tui::copy(&panel.text());
+                panel.notice = "This page copied to the clipboard.".into();
+                return Action::Stay;
+            }
+            // Enter on an agent's page goes to it, the way picking a session resumes it. Only from the row of
+            // pages: in the body Enter belongs to the setting under the cursor.
+            // Only when this view actually opens something. /stats, /config and the rest have views too, and
+            // swallowing Enter there took away the key that steps down into the page.
+            KeyCode::Enter if panel.focus == Focus::Views && panel.tabs.get(panel.tab).and_then(|t| t.views.get(panel.sub)).is_some_and(|v| v.opens.is_some()) => {
+                let what = panel.tabs[panel.tab].views[panel.sub].opens.clone().unwrap_or_default();
+                return Action::Open(what);
             }
             KeyCode::Char('q') if panel.focus != Focus::Options => return Action::Close,
             KeyCode::Tab => {
@@ -1248,6 +1570,12 @@ impl Dialog {
                 KeyCode::PageUp => panel.scroll = panel.scroll.saturating_sub(10),
                 KeyCode::PageDown => panel.scroll += 10,
                 KeyCode::Left => panel.focus = panel.step_level(-1),
+                // Enter on an entry means "take me to this one", which is what the page was opened for.
+                KeyCode::Enter if !panel.entries().is_empty() => {
+                    if let Some(id) = panel.picked() {
+                        return Action::Open(id);
+                    }
+                }
                 KeyCode::Right | KeyCode::Enter => {
                     if panel.settings().get(panel.selected).is_some_and(|s| !s.options.is_empty()) {
                         // Opens on whatever is set now, so stepping in and straight out changes nothing.
@@ -1305,6 +1633,9 @@ impl Dialog {
 
     pub fn key(&mut self, key: event::KeyEvent) -> Action {
         self.notice.clear();
+        // A key moves or changes what is on the page, so marks over the old text would be over the wrong text.
+        self.selection = None;
+        self.dragging = false;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if self.panel.is_some() {
             return self.panel_key(key, ctrl);
@@ -1467,6 +1798,8 @@ pub fn pick(cwd: &Path, query: &str, all: bool) -> Option<String> {
         match event::read() {
             Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => match dialog.key(key) {
                 Action::Open(id) => break Some(id),
+                // The startup picker shows no running jobs, so there is nothing here to stop.
+                Action::Kill(_) => {}
                 Action::Close => break None,
                 Action::Stay => {}
             },
@@ -1539,7 +1872,7 @@ mod tests {
                         vec![("All".into(), vec![Row::Pair("Requests", "9".into())])],
                         vec![("Week".into(), vec![Row::Pair("Requests", "2".into())])],
                         vec![("Month".into(), vec![Row::Pair("Requests", "5".into())])],
-                    ]},
+                    ], opens: None, kills: None},
                     View::plain(vec![("Models".into(), vec![Row::Note("m".into())])]),
                 ],
             },
@@ -1759,6 +2092,64 @@ mod tests {
         assert!(drawn.contains('┤') && drawn.contains('└'), "axis is drawn: {drawn}");
         assert!(drawn.contains("Jul 20") && drawn.contains("Dec 14"), "both ends are dated: {drawn}");
         assert!(drawn.contains("● alias-fast") && drawn.contains("● alias-huge"), "key names each model: {drawn}");
+    }
+
+    /// The key was one line however many names it held, so a long name pushed the later ones off the edge of
+    /// the screen and left their lines on the chart with nothing to say whose they were.
+    #[test]
+    fn the_chart_key_names_every_model_on_as_many_lines_as_it_takes() {
+        let long = [
+            "01 - GPT-OSS-120b - an open model released by OpenAI in August 2025",
+            "02 - Qwen3 235B A22B Instruct 2507 - the largest Qwen3 mixture of experts model hosted at JSC",
+            "03 - Llama 3.3 70B Instruct - Meta's multilingual instruction tuned model",
+        ];
+        let series: Vec<(String, Vec<u64>)> = long.iter().map(|m| (m.to_string(), vec![1, 5, 3])).collect();
+        for width in [100, 60, 36] {
+            let drawn = text_of(&series_lines("t", &series, &[], width));
+            let key: Vec<&str> = drawn.lines().filter(|l| l.contains('●')).collect();
+            assert_eq!(key.len(), 3, "a long name takes a line to itself at {width}: {drawn}");
+            for (line, name) in key.iter().zip(long) {
+                assert!(line.chars().count() <= width, "a key line is wider than {width}: {line:?}");
+                assert!(line.contains(&name[..12]), "the name starts where it should at {width}: {line:?}");
+            }
+        }
+        // Short names share a line, as they did.
+        let short: Vec<(String, Vec<u64>)> = ["a", "b", "c"].iter().map(|m| (m.to_string(), vec![1, 5, 3])).collect();
+        let drawn = text_of(&series_lines("t", &short, &[], 60));
+        assert_eq!(drawn.lines().filter(|l| l.contains('●')).count(), 1, "{drawn}");
+        assert!(drawn.contains("● a · ● b · ● c"), "{drawn}");
+    }
+
+    /// A model's name is the label on the Models page. A label was written whole however long it was, so it
+    /// pushed the figures beside it off the right edge, and below a certain width the subtraction under it
+    /// went negative and took the session down.
+    #[test]
+    fn a_long_label_in_a_grid_is_cut_and_the_figures_beside_it_stay_on_screen() {
+        let pairs: Vec<(String, String)> = [
+            "01 - GPT-OSS-120b - an open model released by OpenAI in August 2025",
+            "02 - Qwen3 235B A22B Instruct 2507 - the largest Qwen3 mixture of experts model hosted at JSC",
+            "Phi 4",
+        ]
+        .iter()
+        .map(|m| (m.to_string(), "42% · in 1.5m · out 34.8k".to_string()))
+        .collect();
+        for width in [120, 80, 60, 40] {
+            let drawn = text_of(&grid_lines(&pairs, width));
+            for line in drawn.lines() {
+                assert!(line.chars().count() <= width, "a line is wider than {width}: {line:?}");
+                assert!(line.contains("42% · in"), "the figures are on screen at {width}: {line:?}");
+            }
+            assert_eq!(drawn.lines().count(), 3, "one model a line: {drawn}");
+        }
+        // Room to spare: the name is whole.
+        assert!(text_of(&grid_lines(&pairs, 200)).contains(&pairs[0].0[..67]));
+        // Narrower than the labels themselves is cramped, not fatal.
+        for width in 0..30 {
+            let _ = grid_lines(&pairs, width);
+        }
+        // And short labels still sit two to a line when both fit whole.
+        let facts: Vec<(String, String)> = [("Sessions", "52"), ("Requests", "97")].iter().map(|(l, v)| (l.to_string(), v.to_string())).collect();
+        assert_eq!(grid_lines(&facts, 100).len(), 1);
     }
 
     #[test]

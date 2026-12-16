@@ -120,7 +120,7 @@ fn transcript(messages: &[Message], each: usize) -> String {
 /// Without this the summary request was simply sent and hoped for: a conversation of many ordinary
 /// messages does not shrink when each is cut to 8,000 characters, so a small model was handed far more
 /// than it could read and refused it — taking the compaction, and the user's own request, down with it.
-fn transcript_within(messages: &[Message], budget: u64, ratio: f64) -> String {
+pub fn transcript_within(messages: &[Message], budget: u64, ratio: f64) -> String {
     let fits = |text: &str| crate::tokens::estimate_at(ratio, text.len() as u64) <= budget;
     // First cut each message harder. That is enough when the size comes from a few enormous messages.
     let mut each = 8_000;

@@ -4,7 +4,9 @@
 //! name without its `-n`, so `@fix` reaches `@fix-1` to `@fix-4`) and `@all`; nobody talks in private, except the
 //! user with `/swarm tell`.
 //!
-//! The board is `~/.bla/swarms/<id>/board.jsonl`, one post per line; a post's number is its line. Each worker is a
+//! The board is `~/.bla/swarms/<id>/board.jsonl`, one post per line; a post's number is its line. Beside it, `owner`
+//! holds the registry id of the conversation that raised it, which is how `/swarm board` finds a conversation's
+//! own board again after it has quit and been resumed. Each worker is a
 //! thread here that sleeps on the board for nothing and, when a post mentions it, runs `bla --json` in its folder
 //! with the new posts, resuming its own session so it keeps its conversation. Inside, the worker has `board_post`
 //! and `board_read` (this plugin again, in member mode, chosen by `BLA_SWARM_BOARD`). A worker's final answer goes
@@ -32,6 +34,31 @@ const ENV_BOARD: &str = "BLA_SWARM_BOARD";
 const ENV_NAME: &str = "BLA_SWARM_MEMBER";
 /// Members at most, verifiers included: each is a full agent, and a swarm spends quota fast.
 pub const MAX_MEMBERS: usize = 8;
+/// The longest a post written *by a model* may be. Generous enough for a real report — a paragraph or two, a
+/// path, a stack trace — and short enough that nobody pastes a file into everyone else's context.
+///
+/// Checked in the tools rather than in [`Board::post`], which is also how a member is handed its brief and how
+/// the swarm records what it did to itself. Capping the primitive capped those too, so a coordinator with a
+/// long brief for a worker could not create the worker at all.
+const MAX_POST: usize = 2000;
+
+/// Refuses a post that is the work rather than a message about it.
+///
+/// A board post lands in the context of every member it names and wakes each of them to read it. Unbounded,
+/// members pasted whole files into it. Hugging Face measured this exact shape: a blackboard of free prose
+/// scored *below* four independent attempts at the same token budget, while passing facts and keeping the talk
+/// short beat them — and they capped a message at a handful of tokens to make the point structural rather than
+/// advisory. `artifact_write` is where something long goes; the post carries its path.
+fn within_a_post(text: &str) -> Result<(), String> {
+    let length = text.chars().count();
+    if length > MAX_POST {
+        return Err(format!(
+            "That post is {length} characters and the board takes {MAX_POST}. A post is a message, not the work: \
+             write the long part with artifact_write and post the path, or say the short version."
+        ));
+    }
+    Ok(())
+}
 /// One wake-up of one worker: a run that goes on longer is stopped.
 const RUN_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
@@ -40,16 +67,16 @@ pub const GUIDE: &str = "You are the coordinator of a swarm. Don't do the techni
 name (parser, api-tests, docs; a pool of similar workers as fix-1, fix-2… so @fix reaches them all) and a brief that says \
 what it owns, what it must not touch, and what done means. The first named agent makes the board. Read-only investigators \
 get kind explore.\n\
-3. Add a verifier (name verifier, or verifier-1…) for every 2 to 4 workers, giving it `verifies` with the names it checks: it \
+2. Add a verifier (name verifier, or verifier-1…) for every 2 to 4 workers, giving it `verifies` with the names it checks: it \
 reads the diffs, runs the tests and reports problems to the worker that wrote the code, which fixes them. It can run on another \
 model. Naming them in `verifies` is what makes it a rule: swarm_done refuses while a verifier has not accepted.\n\
 Members share one web search service, which refuses everyone for minutes when it is asked too fast: tell researchers \
 to search a few times, read the pages they find, and report what they couldn't check rather than keep searching.\n\
-4. When several workers edit or build at once, give each worktree: true, and have them commit before you remove them; \
+3. When several workers edit or build at once, give each worktree: true, and have them commit before you remove them; \
 then merge their branches.\n\
-5. swarm_wait for the board, judge what comes back, swarm_post corrections, and repeat until the work is done and verified. \
+4. swarm_wait for the board, judge what comes back, swarm_post corrections, and repeat until the work is done and verified. \
 When swarm_wait says everyone is idle, the work has stalled: restart it with a post. Remove workers that are done.\n\
-6. Call swarm_done before you say the work is finished: it refuses while a verifier has not accepted what it checks, and tells \
+5. Call swarm_done before you say the work is finished: it refuses while a verifier has not accepted what it checks, and tells \
 you what is left. Then report the outcome to the user. The user can watch with /swarm board, or every member side by side with `bla swarm` in another terminal.";
 
 /// Blablador's models and what each is for, so every member runs on the one its job needs.
@@ -98,7 +125,9 @@ the diffs (git diff), run the tests, and post problems to the worker that wrote 
 When you need something from another member before you can get on, ask them directly with board_ask and wait; the coordinator \
 does not have to carry it. When you answer someone's question, set `about` to the post you are answering (@name#number) so they \
 know it is for them. If you are a verifier, say what you decided with board_verdict rather than in words: the work cannot be \
-called finished until you accept it. If a result is long, write it with artifact_write and post the path instead of the whole thing.";
+called finished until you accept it. An acceptance goes to the coordinator alone, so don't write to the workers about it: every post \
+to a member wakes it, and whatever it says next counts as new work that you would have to accept again. If a result is long, write \
+it with artifact_write and post the path instead of the whole thing.";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Post {
@@ -311,6 +340,8 @@ struct Member {
     /// The members this one verifies. A member with any of these must accept their work before the swarm can
     /// be called done.
     verifies: Vec<String>,
+    /// Its brief, when it was held back rather than posted — given to it on its first real wake-up instead.
+    held: Option<String>,
 }
 
 struct Running {
@@ -347,6 +378,34 @@ impl Running {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// What the team has cost, and how much of it went on talking.
+    ///
+    /// A swarm's whole claim is that several agents beat one, and the only way to see whether it did is to see
+    /// what it spent. Hugging Face's figures put a plain message board *below* four independent attempts at the
+    /// same token budget — the cost of coordinating is the thing that decides it — and bla had every member's
+    /// spend already and showed it nowhere a person would look. The share spent on posts is a rough count from
+    /// their length, not a measurement, and says so.
+    fn spending(&self, posts: &[Post]) -> String {
+        let spent: u64 = self.members.iter().map(|m| *m.tokens.lock().unwrap()).sum();
+        if spent == 0 {
+            return "Nothing spent yet.".into();
+        }
+        let mut most: Vec<(String, u64)> = self.members.iter().map(|m| (m.name.clone(), *m.tokens.lock().unwrap())).collect();
+        most.sort_by_key(|(_, t)| std::cmp::Reverse(*t));
+        let biggest: Vec<String> =
+            most.iter().filter(|(_, t)| *t > 0).take(4).map(|(name, t)| format!("@{name} {}", crate::util::short(*t))).collect();
+        // About four characters to a token, which is the ratio bla assumes anywhere it has not measured one.
+        let said: usize = posts.iter().map(|p| p.text.chars().count()).sum::<usize>() / 4;
+        let share = if spent == 0 { 0 } else { (said as u64 * 100 / spent).min(100) };
+        format!(
+            "{} tokens across {} members — {}\nRoughly {} of it on the board itself (~{share}% of the spend; counted from the posts' length, not measured).",
+            crate::util::short(spent),
+            self.members.len(),
+            biggest.join(" · "),
+            crate::util::short(said as u64),
+        )
     }
 
     /// Every member waiting, which `swarm_wait` reports as a stall. A swarm with nobody in it is not stalled, it
@@ -410,6 +469,7 @@ impl Swarm {
         std::fs::create_dir_all(&dir)
             .and_then(|_| std::fs::write(dir.join("title"), &title))
             .and_then(|_| std::fs::write(dir.join("pid"), std::process::id().to_string()))
+            .and_then(|_| claim(&dir, crate::registry::self_id()))
             .map_err(|e| format!("can't make the board: {e}"))?;
         let board = Board { dir };
         shared.running = Some(Running { id: id.clone(), board, cwd: self.cwd.clone(), members: Vec::new(), seen: 0 });
@@ -417,7 +477,7 @@ impl Swarm {
         let mut added = Vec::new();
         for member in &recipe.members {
             let mode = member.mode.as_deref().unwrap_or("accept-edits");
-            match add_member(r, &self.model, &member.name, &member.brief, mode, member.model.as_deref(), member.worktree, member.verifies.clone()) {
+            match add_member(r, &self.model, &member.name, &member.brief, mode, member.model.as_deref(), member.worktree, member.verifies.clone(), member.wait) {
                 Ok(_) => added.push(format!("@{}", member.name)),
                 // Say what went up before it failed, so nothing is left running unmentioned.
                 Err(e) => {
@@ -442,16 +502,26 @@ fn text_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args[key].as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn to_arg(args: &Value) -> Vec<String> {
-    match &args["to"] {
+/// A list of names the way a model writes one: an array, or a string such as `fix-1, fix-2`.
+fn list_arg(args: &Value, key: &str) -> Vec<String> {
+    match &args[key] {
         Value::Array(a) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
         Value::String(s) => s.split([' ', ',']).filter(|s| !s.is_empty()).map(String::from).collect(),
         _ => Vec::new(),
     }
 }
 
+fn to_arg(args: &Value) -> Vec<String> {
+    list_arg(args, "to")
+}
+
 fn to_schema() -> Value {
     json!({"type": "array", "items": {"type": "string"}, "description": "Names without @: a member, a group (fix for fix-1…), coordinator, or all"})
+}
+
+/// The members a verifier checks, as written in the `verifies` argument: lowercase, without the `@`.
+fn verifies_arg(args: &Value) -> Vec<String> {
+    list_arg(args, "verifies").into_iter().map(|v| v.trim().trim_start_matches('@').to_lowercase()).filter(|v| !v.is_empty()).collect()
 }
 
 const TIMEOUT: Duration = Duration::from_secs(20 * 60);
@@ -486,16 +556,26 @@ impl Tool for AgentTool {
         "agent"
     }
     fn description(&self) -> &str {
-        "Start an agent: a fresh copy of you with its own context. Without a name it does the job and returns its answer \
-         (kind explore is read-only and several run at once; kind general may edit files). With a name it joins the shared \
-         board as @name, keeps its own conversation, and you coordinate it with the swarm_* tools instead of waiting."
+        "Start an agent: a fresh copy of you with its own context (kind explore is read-only and several run at once; kind \
+         general may edit files). It runs in the background and this returns at once with a job id, so you and the user can \
+         carry on: bash_output reads what it has said so far, bash_kill stops it, /jobs shows it. There is no waiting for \
+         one — when it finishes, its answer arrives as a message to you, so start it, get on with something else, and read \
+         the answer when it comes. With a name it instead joins the shared board as @name, keeps its own conversation, and \
+         you coordinate it with the swarm_* tools."
     }
     fn parameters(&self) -> Value {
         json!({"type": "object", "properties": {
             "description": {"type": "string", "description": "A few words on what it does, shown to the user"},
             "prompt": {"type": "string", "description": "The full brief: goal, context, where to look, what to report"},
             "kind": {"type": "string", "enum": ["explore", "general"]},
-            "name": {"type": "string", "description": "Lowercase, e.g. parser or fix-1. Giving one makes it a lasting member of the board instead of a job you wait for"}
+            "name": {"type": "string", "description": "Lowercase, e.g. parser or fix-1. Giving one makes it a lasting member of the board instead of a job you wait for"},
+            // The three below are for a named agent only. They were arguments of `swarm_add`, and the one tool that
+            // replaced it read them but never listed them, so a model had no way to know they were there: a
+            // verifier could not be made a rule (`swarm_done` then said "Verified" to anything), a worker could not
+            // be given its own worktree, and the model-per-job guidance had nothing to act on.
+            "verifies": {"type": "array", "items": {"type": "string"}, "description": "Named agents only: for a verifier, the names of the members it checks (without @). swarm_done refuses until it has accepted what they did."},
+            "worktree": {"type": "boolean", "description": "Named agents only: its own git worktree and branch, for members that edit or build at the same time"},
+            "model": {"type": "string", "description": "Named agents only: by its job, as in the model guide. Leave it out unless the job needs a particular one"}
         }, "required": ["description", "prompt"]})
     }
     fn kind(&self, args: &Value) -> Kind {
@@ -522,7 +602,7 @@ impl Tool for AgentTool {
             return self.add_named(&name, prompt, args, ctx);
         }
         let profile = profile_for(args);
-        let id = crate::registry::new_id(crate::registry::Kind::Task);
+        let id = crate::registry::new_id();
         let kind = args["kind"].as_str().unwrap_or("explore");
         let described = args["description"].as_str().unwrap_or(kind);
         let handle = Arc::new(Mutex::new(crate::registry::Handle::start(
@@ -532,41 +612,98 @@ impl Tool for AgentTool {
             described,
             &self.model,
         )));
+        handle.lock().unwrap().under(profile.name);
         handle.lock().unwrap().state(crate::registry::State::Working);
-        let spec = crate::child::Spec {
-            prompt,
-            model: &self.model,
-            profile,
-            cwd: ctx.cwd,
-            // One job, one answer: a subagent keeps no conversation to come back to.
-            resume: None,
-            system: None,
-            env: Vec::new(),
-            timeout: TIMEOUT,
-            log: crate::registry::log_of(&id),
-            quiet: false,
-        };
-        let report = match crate::child::run(spec, &handle, ctx.cancel, &|_| {}) {
-            Ok(report) => report,
-            Err(e) => {
-                handle.lock().unwrap().state(crate::registry::State::Stopped);
-                return ToolOutput::err(format!("could not start the subagent: {e}"));
-            }
-        };
-        let (o, stopped) = (report.outcome, report.stopped);
-        let tally = o.tally();
-        handle
-            .lock()
-            .unwrap()
-            .state(if stopped.is_some() { crate::registry::State::Stopped } else { crate::registry::State::Done });
-        match (stopped, o.answer.trim().is_empty()) {
-            (None, false) => ToolOutput::ok(format!("{}\n\n{tally}", o.answer.trim())),
-            (Some(why), _) => ToolOutput::err(format!("The subagent was {why}. {}\n{tally}", o.answer.trim())),
-            (None, true) => {
-                let why = o.errors.last().cloned().unwrap_or_default();
-                ToolOutput::err(format!("The subagent gave no answer. {why} {tally}"))
-            }
+
+        // An agent is a background job like any other. It is put in the table whichever way it was asked for,
+        // so /jobs shows it while it works, bash_output reads what it has said so far, and bash_kill stops it.
+        // Waiting for it is then a choice the caller makes, not something the shape of the code forces.
+        let (model, cwd, prompt_text) = (self.model.clone(), ctx.cwd.to_path_buf(), prompt.to_string());
+        let agent_id = id.clone();
+        let watching = handle.clone();
+        // Nobody waits on the far end any more; the sender is kept so the closure's shape is unchanged and
+        // the outcome has somewhere to go if a caller is ever added back.
+        let (done, _answered) = std::sync::mpsc::channel::<(crate::child::Outcome, Option<String>, Option<String>)>();
+        // A hook can refuse an agent before it starts, the way PreToolUse refuses a tool. The surface is the
+        // same shell-hook configuration as every other event, so there is nothing new to learn to use it.
+        let about = json!({"agent_id": id, "name": described, "kind": kind, "model": self.model, "prompt": prompt});
+        if let Some(why) = crate::events::emit("SubagentStart", &about).blocked {
+            handle.lock().unwrap().state(crate::registry::State::Stopped);
+            return ToolOutput::err(format!("A hook refused this agent: {why}"));
         }
+        let announced = about.clone();
+        // Who to give the answer to when it is ready, and what to call it when doing so.
+        let for_whom = crate::registry::self_id();
+        let told = described.to_string();
+        let job = crate::jobs::table().start_work(described, prompt, Some(id.clone()), crate::jobs::Sort::Agent, move |stop, say| {
+            let spec = crate::child::Spec {
+                prompt: &prompt_text,
+                model: &model,
+                profile,
+                cwd: &cwd,
+                // One job, one answer: a subagent keeps no conversation to come back to.
+                resume: None,
+                system: None,
+                env: Vec::new(),
+                timeout: TIMEOUT,
+                log: crate::registry::log_of(&agent_id),
+                quiet: false,
+            };
+            // What it says goes into the job's output as it says it, so a reader sees it working rather than
+            // only its result — the same as watching a build.
+            let report = crate::child::run(spec, &watching, stop, &|v| {
+                if v["type"] == "tool_start" {
+                    say(&format!("· {} {}\n", v["name"].as_str().unwrap_or_default(), v["summary"].as_str().unwrap_or_default()));
+                }
+            });
+            let (outcome, session, stopped, how) = match report {
+                Ok(r) => {
+                    let how = match (&r.stopped, r.outcome.answer.trim().is_empty()) {
+                        (Some(why), _) => why.clone(),
+                        (None, true) => "gave no answer".into(),
+                        (None, false) => format!("answered {}", r.outcome.tally()),
+                    };
+                    (r.outcome, r.session, r.stopped, how)
+                }
+                Err(e) => (crate::child::Outcome::default(), None, Some(e.clone()), format!("could not start: {e}")),
+            };
+            if !outcome.answer.trim().is_empty() {
+                say(&format!("\n{}\n", outcome.answer.trim()));
+            }
+            watching.lock().unwrap().state(if stopped.is_some() { crate::registry::State::Stopped } else { crate::registry::State::Done });
+            // Said once the agent is over, whichever way it ended, so a hook can collect what it did without
+            // the parent having to be the one to tell it. Nothing is refused here: it has already happened.
+            let mut ending = announced.clone();
+            ending["how"] = json!(how);
+            ending["tokens"] = json!(outcome.tokens);
+            ending["tools"] = json!(outcome.tools);
+            ending["answer"] = json!(outcome.answer.trim());
+            crate::events::emit("SubagentStop", &ending);
+            // The answer is delivered, not waited for. An agent is always asynchronous, so nobody is holding
+            // the turn to receive what it found — and a result that has to be remembered and collected is a
+            // result that gets forgotten. It goes to the mailbox of whoever started it: durable, survives a
+            // restart, and arrives in the conversation as an envelope like any other message.
+            if let Some(parent) = &for_whom {
+                let note = match (&stopped, outcome.answer.trim().is_empty()) {
+                    (Some(why), _) => format!("Agent @{told} was {why}. {}", outcome.answer.trim()),
+                    (None, true) => format!("Agent @{told} finished without an answer. {}", outcome.errors.last().cloned().unwrap_or_default()),
+                    (None, false) => format!("Agent @{told} finished {}:\n\n{}", outcome.tally(), outcome.answer.trim()),
+                };
+                let _ = crate::registry::send(parent, &agent_id, &told, note.trim());
+            }
+            let _ = done.send((outcome, session, stopped));
+            how
+        });
+
+        // An agent is always asynchronous. There is no option to wait for one: waiting is exactly what made a
+        // subagent hold the whole conversation — the user's next message included — for as long as it took.
+        // Its answer is delivered to this conversation when it is ready, so nothing is lost by not standing
+        // still for it, and nothing has to be remembered to go and collect.
+        ToolOutput::ok(format!(
+            "Started {described} as background job {job} (agent {id}). It runs while you carry on, and its answer will \
+             arrive here as a message when it is done — do not wait for it, and do not poll it. Meanwhile bash_output \
+             with id {job} reads what it has said so far, bash_kill stops it, and /jobs shows it."
+        ))
     }
 }
 
@@ -584,18 +721,18 @@ impl AgentTool {
             if let Err(e) = std::fs::create_dir_all(&dir)
                 .and_then(|_| std::fs::write(dir.join("title"), &title))
                 .and_then(|_| std::fs::write(dir.join("pid"), std::process::id().to_string()))
+                .and_then(|_| claim(&dir, crate::registry::self_id()))
             {
                 return ToolOutput::err(format!("can't make the board: {e}"));
             }
             shared.running = Some(Running { id, board: Board { dir }, cwd: ctx.cwd.to_path_buf(), members: Vec::new(), seen: 0 });
         }
         let Some(r) = shared.running.as_mut() else { return ToolOutput::err("The board could not be started.") };
-        let mode = if args["kind"].as_str() == Some("general") { "accept-edits" } else { "plan" };
-        let verifies: Vec<String> = match &args["verifies"] {
-            Value::Array(a) => a.iter().filter_map(|v| v.as_str()).map(|v| v.trim_start_matches('@').to_lowercase()).collect(),
-            _ => Vec::new(),
-        };
-        match add_member(r, &self.model, name, brief, mode, None, args["worktree"].as_bool().unwrap_or(false), verifies) {
+        // careful, not plan: plan refuses every command, so a reader could open whole files and never grep. It
+        // still declines anything that changes one, and a member has nobody to ask for an exception.
+        let mode = if args["kind"].as_str() == Some("general") { "accept-edits" } else { "careful" };
+        let verifies = verifies_arg(args);
+        match add_member(r, &self.model, name, brief, mode, text_arg(args, "model"), args["worktree"].as_bool().unwrap_or(false), verifies, false) {
             Ok(said) => ToolOutput::ok(format!("{said}. It is working; swarm_wait for its posts, or swarm_post to it.")),
             Err(e) => ToolOutput::err(e),
         }
@@ -624,20 +761,49 @@ fn add_worktree(cwd: &Path, board: &Path, id: &str, name: &str) -> Result<PathBu
     Ok(cwd.strip_prefix(&root).map(|rel| folder.join(rel)).unwrap_or(folder))
 }
 
+/// Every member's stop switch, by the registry id of the agent it is.
+///
+/// A member is a thread the coordinator owns rather than an entry in the job table, so `/jobs` could list one —
+/// the registry knows about it — and then had nothing to end it with: pressing `k` on a member said "use
+/// /swarm remove" and left the person to type it. Anything that runs and is listed has to be stoppable from the
+/// page that lists it, so the switch is put where a page can reach it. Nothing else here is global: the board,
+/// the roster and the members themselves stay with the conversation that raised them.
+fn stoppers() -> &'static Mutex<Vec<(String, Arc<AtomicBool>)>> {
+    static STOPPERS: std::sync::OnceLock<Mutex<Vec<(String, Arc<AtomicBool>)>>> = std::sync::OnceLock::new();
+    STOPPERS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Stops the swarm member with this registry id, if it is one. The member reports its own ending on the board
+/// and in the registry, the same as if its work had finished.
+pub fn stop_member(agent: &str) -> Option<String> {
+    let found = stoppers().lock().unwrap().iter().find(|(id, _)| id == agent).map(|(_, kill)| kill.clone())?;
+    if found.swap(true, Ordering::Relaxed) {
+        return Some("It is already stopping.".into());
+    }
+    Some("Stopping it. Its worktree and branch, if it has them, stay.".into())
+}
+
 /// The thread that sleeps on the board for one member and runs it when a post mentions it.
 fn spawn_worker(m: &Member, board: Board) {
     let (name, models, on, mode, folder) = (m.name.clone(), m.models.clone(), m.on.clone(), m.mode.clone(), m.folder.clone());
     let (state, kill, doing, tokens) = (m.state.clone(), m.kill.clone(), m.doing.clone(), m.tokens.clone());
+    // A brief that was not posted, because posting it would have started this member before there was anything
+    // for it to do. It goes at the top of whatever first wakes it instead, so it is told what it is for and what
+    // is being asked of it in the same breath.
+    let mut held = m.held.clone();
     board.set_state(&name, "waiting", &models[0], "");
     // A member is an agent like any other: it goes in the one registry beside this session and any task child,
     // so "what is running" has a single answer. Its own .state file stays for `bla swarm`.
+    let agent_id = crate::registry::new_id();
     let agent = Arc::new(Mutex::new(crate::registry::Handle::start(
-        &crate::registry::new_id(crate::registry::Kind::Member),
+        &agent_id,
         crate::registry::Kind::Member,
         crate::registry::self_id().as_deref(),
         &name,
         &models[0],
     )));
+    // So `k` on its page can end it: the id a page shows is the id a page can stop.
+    stoppers().lock().unwrap().push((agent_id.clone(), kill.clone()));
     std::thread::spawn(move || {
         // Where this worker has read up to, in bytes. It used to be a count of posts, which meant every poll
         // parsed the whole board — twice a second, per member, for ever.
@@ -655,7 +821,11 @@ fn spawn_worker(m: &Member, board: Board) {
             *state.lock().unwrap() = State::Working;
             board.set_state(&name, "working", &models[*on.lock().unwrap()], "");
             agent.lock().unwrap().state(crate::registry::State::Working);
-            let mut prompt = String::from("New posts on the board for you:\n");
+            let mut prompt = String::new();
+            if let Some(brief) = held.take() {
+                prompt.push_str(&format!("Your brief: {brief}\n\n"));
+            }
+            prompt.push_str("New posts on the board for you:\n");
             for p in &new {
                 prompt.push_str(&p.line());
                 prompt.push('\n');
@@ -730,6 +900,9 @@ fn spawn_worker(m: &Member, board: Board) {
         *state.lock().unwrap() = State::Killed;
         board.set_state(&name, "killed", &models[*on.lock().unwrap()], "");
         agent.lock().unwrap().state(crate::registry::State::Stopped);
+        // Nothing left to stop, so the switch goes: a list of them that only grows would offer to end members
+        // that ended long ago.
+        stoppers().lock().unwrap().retain(|(id, _)| id != &agent_id);
     });
 }
 
@@ -826,6 +999,9 @@ impl Tool for PostTool {
         let shared = self.shared.lock().unwrap();
         let Some(r) = shared.running.as_ref() else { return ToolOutput::err("No agents yet. Start one by giving the agent tool a name.") };
         let Some(text) = text_arg(args, "text") else { return ToolOutput::err("Write something.") };
+        if let Err(why) = within_a_post(text) {
+            return ToolOutput::err(why);
+        }
         match r.board.post(COORDINATOR, &to_arg(args), text, false) {
             Ok(n) => ToolOutput::ok(format!("Posted #{n}.")),
             Err(e) => ToolOutput::err(e),
@@ -925,6 +1101,7 @@ fn add_member(
     asked_model: Option<&str>,
     worktree: bool,
     verifies: Vec<String>,
+    wait: bool,
 ) -> Result<String, String> {
     if !valid_name(name) {
         return Err("Names are lowercase letters, digits and dashes, up to 32, and not all, coordinator or user.".into());
@@ -942,8 +1119,12 @@ fn add_member(
     }
     let models = if blablador { models_for(name, mode, asked_model) } else { vec![asked_model.unwrap_or(own_model).to_string()] };
     let folder = if worktree { add_worktree(&r.cwd, &r.board.dir, &r.id, name)? } else { r.cwd.clone() };
-    r.board.post(COORDINATOR, std::slice::from_ref(&name.to_string()), &format!("Brief for @{name}: {brief}"), false)?;
+    // Posting the brief is what starts a member, so a member that must not start yet keeps it instead.
+    if !wait {
+        r.board.post(COORDINATOR, std::slice::from_ref(&name.to_string()), &format!("Brief for @{name}: {brief}"), false)?;
+    }
     let member = Member {
+        held: wait.then(|| brief.to_string()),
         verifies,
         name: name.to_string(),
         models,
@@ -959,27 +1140,41 @@ fn add_member(
     spawn_worker(&member, r.board.clone());
     r.members.push(member);
     let place = if worktree { format!(" in its worktree {} (branch swarm/{}/{name})", folder.display(), r.id) } else { String::new() };
-    Ok(format!("@{name} added and briefed{place}"))
+    let how = if wait { "added, waiting for its first post" } else { "added and briefed" };
+    Ok(format!("@{name} {how}{place}"))
 }
 
-/// What is still unverified: for each verifier, the members it checks whose latest word came after its latest
-/// acceptance. Kept apart from the tool so it can be checked without a swarm running.
+/// What is still unverified: for each verifier, the members it checks that it has not accepted, or that have
+/// asked it to look again since. Kept apart from the tool so it can be checked without a swarm running.
+///
+/// An acceptance is invalidated only by a later post the member addressed **to that verifier** — not by any post
+/// at all. The stricter rule reopened the gate on a worker saying "acknowledged, nothing further needed", which
+/// cannot be told apart from new work by its timestamp; the coordinator then asked for another acceptance, which
+/// produced another acknowledgement, and a one-file task cost six extra model requests on a loop that ended only
+/// because the worker ran out of things to say. A worker that has really redone something tells its verifier, by
+/// name or `@all`, because that is what its brief asks of it; a worker replying to the coordinator is the
+/// coordinator's business, and the coordinator is the one calling `swarm_done`.
 fn outstanding(posts: &[Post], verifiers: &[(String, Vec<String>)]) -> Vec<String> {
     let mut left = Vec::new();
     for (verifier, watched) in verifiers {
-        // When it last accepted, and when each member it watches last said anything.
         let accepted = posts
             .iter()
             .filter(|p| &p.from == verifier && p.verdict.as_deref() == Some("accepted"))
             .map(|p| p.time)
             .max();
         for name in watched {
-            let Some(said) = posts.iter().filter(|p| &p.from == name).map(|p| p.time).max() else { continue };
-            match accepted {
-                // Accepting before the work changed says nothing about the work as it stands now.
-                Some(when) if when >= said => {}
-                Some(_) => left.push(format!("@{verifier} accepted @{name}'s work, but @{name} has said something since")),
-                None => left.push(format!("@{verifier} has not accepted @{name}'s work")),
+            // Anything at all from the member: without it there is no work to have verified.
+            if !posts.iter().any(|p| &p.from == name) {
+                continue;
+            }
+            // And the last time it put something in front of this verifier.
+            let asked = posts.iter().filter(|p| &p.from == name && p.for_member(verifier)).map(|p| p.time).max();
+            match (accepted, asked) {
+                (None, _) => left.push(format!("@{verifier} has not accepted @{name}'s work")),
+                (Some(when), Some(asked)) if asked > when => {
+                    left.push(format!("@{verifier} accepted @{name}'s work, but @{name} has asked it to look again since"))
+                }
+                (Some(_), _) => {}
             }
         }
     }
@@ -1078,18 +1273,317 @@ fn remove(m: &Member, discard: bool, id: &str) -> Result<String, String> {
 }
 
 fn board_text(r: &Running, last: usize) -> String {
-    let posts: Vec<Post> = r.board.posts().into_iter().filter(|p| !p.private).collect();
+    // The same question `swarm_done` asks, answered on the page: a person watching a swarm wants to know what is
+    // holding it up, and until now the only way to find out was to be the model and call the tool.
+    let verifiers: Vec<(String, Vec<String>)> =
+        r.members.iter().filter(|m| !m.verifies.is_empty()).map(|m| (m.name.clone(), m.verifies.clone())).collect();
+    let gate = if verifiers.is_empty() {
+        "Nobody has been given anything to verify, so swarm_done is not held up.".to_string()
+    } else {
+        match outstanding(&r.board.posts(), &verifiers) {
+            left if left.is_empty() => "Everything a verifier watches has been accepted.".into(),
+            left => left.join("\n"),
+        }
+    };
+    board_page(&r.board, "", &r.roster(), Some(&gate), Some(&r.spending(&r.board.posts())), last)
+}
+
+/// How many lines of a post are shown before the rest is folded away. The same three as everywhere else bla
+/// folds something long, so a board reads like the rest of a conversation rather than like a log file.
+const POST_LINES: usize = 3;
+
+/// How many posts a board page ends with: about a screen, so what is above them is still on it.
+const SHOWN_POSTS: usize = 12;
+
+/// A board as `/swarm board` prints it.
+///
+/// A status page, not a chat log. It used to print every post as one long `@from#n → @to: text` paragraph,
+/// wrapped across four lines and clipped mid-sentence at 600 characters, with no times and nothing to separate
+/// one post from the next — so the questions a person actually opens it with (who is alive, who is stuck, what
+/// verification is waiting on, how much has been spent talking) were answerable only by reading all of it. So
+/// the counts come first, then who is on it, then what the gate says, and the posts last: a time, an aligned
+/// sender, and the text indented under it, folded like anything else long.
+///
+/// `note` is a line about the board itself, such as that nothing is running it now; empty for the one this
+/// conversation runs. `gate` is what verification is waiting on, where that is known — it is not, for a board
+/// read back from disk, because who verifies whom lives in the running swarm and not in the files.
+fn board_page(board: &Board, note: &str, roster: &str, gate: Option<&str>, spent: Option<&str>, last: usize) -> String {
+    let posts: Vec<Post> = board.posts().into_iter().filter(|p| !p.private).collect();
     let skip = posts.len().saturating_sub(last);
-    let lines: Vec<String> = posts[skip..].iter().map(|p| crate::util::clip(&p.line(), 600).to_string()).collect();
+    let now = now();
+    let mut out = vec![format!("Swarm: {}  ·  {}", board.title(), board.dir.display())];
+    // The one line that answers "is anything happening": how much has been said, by how many, and how long ago.
+    let who = posts.iter().map(|p| p.from.as_str()).collect::<std::collections::BTreeSet<_>>().len();
+    let quiet = posts.iter().map(|p| p.time).max().map(|t| ago(now, t)).unwrap_or_else(|| "nothing yet".into());
+    out.push(format!("{} posts · {who} talking · last {quiet}", posts.len()));
+    if !note.trim().is_empty() {
+        out.push(note.trim().to_string());
+    }
+    out.push(String::new());
+    out.push("Members".into());
+    out.extend(roster.lines().map(|l| format!("  {l}")));
+    if let Some(spent) = spent {
+        out.push(String::new());
+        out.push("Spent".into());
+        out.extend(spent.lines().map(|l| format!("  {l}")));
+    }
+    if let Some(gate) = gate {
+        out.push(String::new());
+        out.push("Verification".into());
+        out.extend(gate.lines().map(|l| format!("  {l}")));
+    }
+    out.push(String::new());
+    out.push(if posts.is_empty() { "No posts yet.".into() } else { format!("Posts ({} of {})", posts.len() - skip, posts.len()) });
+    if skip > 0 {
+        out.push(format!("  … {skip} earlier, in {}", board.dir.join("board.jsonl").display()));
+    }
+    let width = page_width();
+    for p in &posts[skip..] {
+        out.push(said(p, now, width));
+    }
+    out.join("\n")
+}
+
+/// One post: who and when on the first line, what they said indented under it.
+///
+/// Wrapped here rather than left to the screen. A long line handed to the transcript wraps at column zero, which
+/// puts the second half of a post hard against the left margin and undoes the indent that said which post it
+/// belonged to — the thing that made the old page unreadable in the first place.
+fn said(p: &Post, now: u64, width: usize) -> String {
+    const INDENT: &str = "        ";
+    let to = p.to.iter().map(|t| format!("@{}", t.trim_start_matches('@'))).collect::<Vec<_>>().join(" ");
+    // A verdict is the thing a reader is hunting for, so it goes where the eye already is rather than inside
+    // the prose: an acceptance is what decides whether the work can be called done.
+    let verdict = p.verdict.as_deref().map(|v| format!("  [{}]", v.to_uppercase())).unwrap_or_default();
+    let about = p.about.as_deref().map(|a| format!(" (answering {a})")).unwrap_or_default();
+    let head = format!("@{}#{} → {to}{about}{verdict}", p.from, p.n);
+    let mut lines = vec![format!("  {:>11}  {}", ago(now, p.time), crate::util::clip(&head, width.saturating_sub(15)))];
+    let body = width.saturating_sub(INDENT.len()).max(20);
+    let wrote: Vec<String> = p.text.trim().lines().filter(|l| !l.trim().is_empty()).flat_map(|l| crate::picker::wrap(l.trim(), body)).collect();
+    lines.extend(wrote.iter().take(POST_LINES).map(|l| format!("{INDENT}{l}")));
+    if wrote.len() > POST_LINES {
+        lines.push(format!("{INDENT}… {} more lines", wrote.len() - POST_LINES));
+    }
+    lines.join("\n")
+}
+
+/// How wide to lay the page out. The command runs in the terminal that asked for it, so the terminal is the
+/// honest answer; a pipe or `--json` has no size, and 100 is a sane page either way.
+///
+/// Four columns short of the terminal, because the transcript draws inside a border and a line laid out to the
+/// full width wraps one word onto the margin — which is the fault this wrapping exists to avoid.
+fn page_width() -> usize {
+    ratatui::crossterm::terminal::size().map(|(w, _)| w as usize).unwrap_or(100).clamp(40, 120) - 4
+}
+
+// ---------- Boards on disk ----------
+
+/// Where every board lives.
+fn swarms_dir() -> PathBuf {
+    crate::util::bla_home().join("swarms")
+}
+
+/// Records which conversation raised a board, so that conversation can find it again after it has quit and been
+/// resumed. The name is the registry id of the agent that is making it — the one thing both creation paths know —
+/// and a resumed conversation keeps its id. Nothing is written when there is no id to write (a test, a bare
+/// process), and a board without one still reads; it just belongs to nobody in particular.
+fn claim(dir: &Path, owner: Option<String>) -> std::io::Result<()> {
+    match owner {
+        Some(owner) => std::fs::write(dir.join("owner"), owner),
+        None => Ok(()),
+    }
+}
+
+/// One board found on disk.
+#[derive(Debug, PartialEq)]
+struct Listed {
+    id: String,
+    dir: PathBuf,
+    title: String,
+    /// The registry id of the conversation that raised it, when it was recorded.
+    owner: Option<String>,
+    /// Seconds since the epoch of its last post, as far as the file says.
+    touched: u64,
+    /// The process that raised it.
+    pid: Option<u32>,
+}
+
+impl Listed {
+    /// The chat that raised it is still a live process, so it may still be going. Asked only of the boards that
+    /// are shown: each answer is a process spawned.
+    fn live(&self) -> bool {
+        self.pid.is_some_and(crate::audit::alive)
+    }
+}
+
+/// Every board under `root`, newest first. Boards are append-only, so a file's own modification time is the
+/// moment of its last post and no board has to be read to be placed.
+fn boards_in(root: &Path) -> Vec<Listed> {
+    let mut list: Vec<Listed> = std::fs::read_dir(root)
+        .map(|entries| entries.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.join("board.jsonl").is_file()).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|dir| {
+            let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+            let touched = std::fs::metadata(dir.join("board.jsonl"))
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            Listed {
+                id: dir.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                title: read("title").unwrap_or_default(),
+                owner: read("owner"),
+                pid: read("pid").and_then(|p| p.parse().ok()),
+                touched,
+                dir,
+            }
+        })
+        .collect();
+    list.sort_by(|a, b| b.touched.cmp(&a.touched).then_with(|| b.id.cmp(&a.id)));
+    list
+}
+
+/// The newest board that one of `mine` raised. `mine` is every id this conversation has answered to.
+fn owned_by<'a>(boards: &'a [Listed], mine: &[String]) -> Option<&'a Listed> {
+    boards.iter().find(|b| b.owner.as_ref().is_some_and(|o| mine.contains(o)))
+}
+
+/// The board a person meant: its whole id, or a part of it that only one board has.
+fn find_board<'a>(boards: &'a [Listed], what: &str) -> Result<&'a Listed, String> {
+    let what = what.trim();
+    if let Some(exact) = boards.iter().find(|b| b.id == what) {
+        return Ok(exact);
+    }
+    let near: Vec<&Listed> = boards.iter().filter(|b| b.id.contains(what)).collect();
+    match near.as_slice() {
+        [one] => Ok(one),
+        [] => Err(format!("No board matches {what}. /swarm board lists the ones there are.")),
+        many => Err(format!(
+            "{what} could mean any of {}. Use more of the id.",
+            many.iter().take(6).map(|b| b.id.as_str()).collect::<Vec<_>>().join(", ")
+        )),
+    }
+}
+
+/// How long ago, in the way the rest of bla says it.
+fn ago(now: u64, then: u64) -> String {
+    format!("{} ago", crate::picker::spell_duration(now.saturating_sub(then) as i64))
+}
+
+/// What to say when this conversation has no board of its own: which boards there are, how recent, and how to
+/// read one. A bare "no swarm" was a dead end for someone who had just watched one run in another window.
+fn listing(boards: &[Listed], now: u64) -> String {
+    if boards.is_empty() {
+        return "No swarm has run on this machine yet. /swarm TASK starts one, /swarm recipes lists ready-made teams.".into();
+    }
+    const SHOWN: usize = 8;
+    let rows: Vec<String> = boards
+        .iter()
+        .take(SHOWN)
+        .map(|b| {
+            let posts = Board { dir: b.dir.clone() }.posts().iter().filter(|p| !p.private).count();
+            let title = if b.title.is_empty() { "untitled".to_string() } else { crate::util::clip(&b.title, 60).to_string() };
+            format!("  {}  {:<11} {:>3} posts  {title}", b.id, if b.live() { "running".to_string() } else { ago(now, b.touched) }, posts)
+        })
+        .collect();
+    let more = if boards.len() > SHOWN { format!("\n  … and {} older ones (`bla swarm list` shows every one)", boards.len() - SHOWN) } else { String::new() };
     format!(
-        "Swarm: {} ({} posts) · {}\n\nRoster:\n{}\n\n{}{}",
-        r.board.title(),
-        posts.len(),
-        r.board.dir.display(),
-        r.roster(),
-        if skip > 0 { format!("… {skip} earlier posts\n") } else { String::new() },
-        if lines.is_empty() { "No posts yet.".into() } else { lines.join("\n") }
+        "This conversation has not run a swarm. Boards on this machine, newest first:\n{}{more}\n\n\
+         /swarm board ID reads one here (any part of the ID that only one board has will do). `bla swarm ID` in another terminal \
+         watches one live. /swarm TASK starts a new one.",
+        rows.join("\n")
     )
+}
+
+/// Which board `/swarm board` is about.
+#[derive(Debug, PartialEq)]
+enum Shown<'a> {
+    /// The one this process is running: its members are threads here, so the roster is exact.
+    Live,
+    /// One on disk.
+    Saved(&'a Listed),
+    /// None in particular: say which there are.
+    List,
+}
+
+/// Asked for by name, that board. Otherwise the one running here, else the one this conversation raised before
+/// (it may have quit and been resumed since), else a list. `running` is the id of the board this process runs.
+fn which_board<'a>(running: Option<&str>, boards: &'a [Listed], mine: &[String], asked: &str) -> Result<Shown<'a>, String> {
+    let asked = asked.trim();
+    if !asked.is_empty() {
+        return match find_board(boards, asked) {
+            Ok(b) if running == Some(b.id.as_str()) => Ok(Shown::Live),
+            Ok(b) => Ok(Shown::Saved(b)),
+            // Raised a moment ago and not written to yet, so it is not on disk to be found.
+            Err(_) if running.is_some_and(|r| r.contains(asked)) => Ok(Shown::Live),
+            Err(e) => Err(e),
+        };
+    }
+    if running.is_some() {
+        return Ok(Shown::Live);
+    }
+    Ok(owned_by(boards, mine).map(Shown::Saved).unwrap_or(Shown::List))
+}
+
+/// `/swarm board [ID]`. It used to read only what this process was running, so any conversation that was not
+/// coordinating at that moment — a new one, or one resumed after the swarm finished — said there was no swarm
+/// while the boards sat on disk.
+fn board_command(running: Option<&Running>, session: &str, asked: &str) -> Result<String, String> {
+    let boards = boards_in(&swarms_dir());
+    // Everything this conversation answers to: this process's own id, and the record that points at its session.
+    let mut mine: Vec<String> = crate::registry::self_id().into_iter().collect();
+    mine.extend(crate::registry::for_session(session).map(|a| a.id));
+    Ok(match which_board(running.map(|r| r.id.as_str()), &boards, &mine, asked)? {
+        // A screenful. Forty posts at three lines each scrolled the counts, the roster and the gate — the part
+        // worth having — off the top of the page before the reader saw them, which is the opposite of the point.
+        Shown::Live => running.map(|r| board_text(r, SHOWN_POSTS)).unwrap_or_default(),
+        Shown::Saved(b) => saved_board_text(b, SHOWN_POSTS),
+        Shown::List => listing(&boards, now()),
+    })
+}
+
+/// Who was on a board and what each last said, from the state files its members left. Only what was last
+/// written: the board has no process of its own to ask.
+fn saved_roster(board: &Board) -> String {
+    let posts = board.posts();
+    let mut names: Vec<String> = std::fs::read_dir(board.dir.join("logs"))
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter_map(|e| e.file_name().to_string_lossy().strip_suffix(".state").map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    if names.is_empty() {
+        return "Nobody was recorded on it.".into();
+    }
+    names
+        .iter()
+        .map(|name| {
+            let saved = std::fs::read_to_string(board.dir.join("logs").join(format!("{name}.state"))).unwrap_or_default();
+            let mut lines = saved.lines();
+            let (state, model) = (lines.next().unwrap_or("?"), lines.next().unwrap_or(""));
+            let last = posts.iter().rev().find(|p| &p.from == name).map(|p| format!("#{}", p.n)).unwrap_or_else(|| "–".into());
+            format!("@{name:<14} {state:<8} {model}  last post {last}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A board read from disk: one this conversation raised earlier, or one it was asked for by name.
+fn saved_board_text(b: &Listed, last: usize) -> String {
+    let board = Board { dir: b.dir.clone() };
+    let note = if b.live() {
+        "Its chat is still open, so it may be going; the roster is as members last wrote it.\n"
+    } else {
+        "Nothing is running it now; the roster is as members last wrote it.\n"
+    };
+    // No gate: who verifies whom belongs to the running swarm, and the files do not record it. Saying nothing
+    // is better than a page that implies nothing was being verified.
+    board_page(&board, note, &saved_roster(&board), None, None, last)
 }
 
 // ---------- A member's tools ----------
@@ -1121,6 +1615,9 @@ impl Tool for MemberPost {
     }
     fn run(&self, args: &Value, _: &ToolCtx) -> ToolOutput {
         let Some(text) = text_arg(args, "text") else { return ToolOutput::err("Write something.") };
+        if let Err(why) = within_a_post(text) {
+            return ToolOutput::err(why);
+        }
         let about = text_arg(args, "about").map(String::from);
         match self.board.post_about(&self.name, &to_arg(args), text, false, about) {
             Ok(n) => ToolOutput::ok(format!("Posted #{n}.")),
@@ -1162,6 +1659,9 @@ impl Tool for MemberAsk {
             return ToolOutput::err("Say who to ask.")
         };
         let Some(text) = text_arg(args, "text") else { return ToolOutput::err("Write the question.") };
+        if let Err(why) = within_a_post(text) {
+            return ToolOutput::err(why);
+        }
         if to == self.name {
             return ToolOutput::err("That is you.");
         }
@@ -1191,6 +1691,21 @@ impl Tool for MemberAsk {
     }
 }
 
+/// Who a verdict is for. The coordinator always reads it. A rejection also goes to whoever must act on it, which
+/// wakes them. An acceptance goes to the coordinator alone: addressed to the workers it woke them for nothing, and
+/// the acknowledgement each then posted came after the acceptance, so `swarm_done` read it as new work and refused
+/// until the verifier accepted again — which woke them again.
+fn verdict_recipients(accepted: bool, asked: Vec<String>) -> Vec<String> {
+    if accepted {
+        return vec![COORDINATOR.to_string()];
+    }
+    let mut to: Vec<String> = asked.into_iter().map(|t| t.trim().trim_start_matches('@').to_string()).filter(|t| !t.is_empty()).collect();
+    if !to.iter().any(|t| t == COORDINATOR) {
+        to.push(COORDINATOR.to_string());
+    }
+    to
+}
+
 /// A verifier's judgement. Its acceptance is what `swarm_done` looks for, so it has to be a thing a member
 /// does rather than a sentence it writes.
 struct MemberVerdict {
@@ -1203,7 +1718,9 @@ impl Tool for MemberVerdict {
         "board_verdict"
     }
     fn description(&self) -> &str {
-        "For a verifier: accept or reject the work you checked. The swarm cannot be called done until you accept, so say          what was wrong when you reject, addressed to whoever wrote it."
+        "For a verifier: accept or reject the work you checked. The swarm cannot be called done until you accept. A rejection \
+         says what was wrong and is addressed to whoever wrote it, which wakes them; an acceptance goes to the coordinator \
+         alone, because anything a member says after it counts as new work."
     }
     fn parameters(&self) -> Value {
         json!({"type": "object", "properties": {
@@ -1220,14 +1737,18 @@ impl Tool for MemberVerdict {
     }
     fn run(&self, args: &Value, _: &ToolCtx) -> ToolOutput {
         let Some(text) = text_arg(args, "text") else { return ToolOutput::err("Say what you checked.") };
-        let Some(accepted) = args["accepted"].as_bool() else { return ToolOutput::err("Say whether you accept it.") };
-        let mut to = to_arg(args);
-        if !to.iter().any(|t| t == COORDINATOR) {
-            to.push(COORDINATOR.to_string());
+        if let Err(why) = within_a_post(text) {
+            return ToolOutput::err(why);
         }
+        let Some(accepted) = args["accepted"].as_bool() else { return ToolOutput::err("Say whether you accept it.") };
+        let to = verdict_recipients(accepted, to_arg(args));
         let verdict = Some(if accepted { "accepted".to_string() } else { "rejected".to_string() });
         match self.board.post_full(&self.name, &to, text, false, None, verdict) {
-            Ok(n) => ToolOutput::ok(format!("Posted #{n} as {}.", if accepted { "accepted" } else { "rejected" })),
+            Ok(n) => ToolOutput::ok(format!(
+                "Posted #{n} as {}{}.",
+                if accepted { "accepted" } else { "rejected" },
+                if accepted { ", to the coordinator only" } else { "" }
+            )),
             Err(e) => ToolOutput::err(e),
         }
     }
@@ -1283,21 +1804,36 @@ impl Plugin for Swarm {
             ];
         }
         let s = &self.shared;
-        vec![
-            // One way to start an agent, named or not. `swarm_add` was the same thing for the named case and is
-            // gone; `swarm_start` is gone too, since naming the first agent makes the board.
-            Arc::new(AgentTool {
+        // How far down this agent already is: a conversation is 0, an agent it started is 1. An agent may
+        // start agents of its own only while the cap leaves room below it, and it is given the tool only
+        // then — a tool that always refuses is worse than one that is not there, because the model spends a
+        // turn finding out.
+        let depth = crate::registry::self_id()
+            .map(|me| crate::registry::depth_of(&me, &crate::registry::all()))
+            .unwrap_or(0);
+        let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
+        if depth < self.max_depth {
+            // One way to start an agent, named or not. `swarm_add` was the same thing for the named case and
+            // is gone; `swarm_start` is gone too, since naming the first agent makes the board.
+            tools.push(Arc::new(AgentTool {
                 shared: s.clone(),
                 model: self.model.clone(),
                 max_agents: self.max_agents,
                 max_depth: self.max_depth,
-            }),
-            Arc::new(PostTool { shared: s.clone() }),
-            Arc::new(Wait { shared: s.clone() }),
-            Arc::new(Status { shared: s.clone() }),
-            Arc::new(Done { shared: s.clone() }),
-            Arc::new(Remove { shared: s.clone() }),
-        ]
+            }));
+        }
+        // Running a board is the conversation's job. An agent that is itself someone's worker may start
+        // helpers of its own, but it does not get the coordinator's tools for a swarm it is not running.
+        if depth == 0 {
+            tools.extend([
+                Arc::new(PostTool { shared: s.clone() }) as Arc<dyn Tool>,
+                Arc::new(Wait { shared: s.clone() }),
+                Arc::new(Status { shared: s.clone() }),
+                Arc::new(Done { shared: s.clone() }),
+                Arc::new(Remove { shared: s.clone() }),
+            ]);
+        }
+        tools
     }
     fn commands(&self) -> Vec<CommandSpec> {
         if self.member.is_some() {
@@ -1305,7 +1841,7 @@ impl Plugin for Swarm {
         }
         vec![CommandSpec {
             name: "swarm".into(),
-            help: "TASK: a team of named workers on one board; /swarm recipes, /swarm recipe NAME TASK, /swarm board, /swarm tell NAME TEXT, /swarm stop".into(),
+            help: "TASK: a team of named workers on one board; /swarm recipes, /swarm recipe NAME TASK, /swarm board [ID], /swarm tell NAME TEXT, /swarm stop".into(),
         }]
     }
     fn system_prompt(&self, _: &Session, sections: &mut Vec<String>) {
@@ -1350,10 +1886,7 @@ impl Plugin for Swarm {
         let shared = self.shared.lock().unwrap();
         Some(match word {
             "" => Err("/swarm TASK starts one; /swarm recipes lists ready-made teams; /swarm board shows the board.".into()),
-            "board" | "status" => match shared.running.as_ref() {
-                Some(r) => Ok(CommandResult::Output(board_text(r, 40))),
-                None => Ok(CommandResult::Output("No swarm in this conversation.".into())),
-            },
+            "board" | "status" => board_command(shared.running.as_ref(), ctx.session.id, rest).map(CommandResult::Output),
             "tell" => {
                 let (who, text) = rest.split_once(' ').unwrap_or((rest, ""));
                 let who = who.trim_start_matches('@');
@@ -1378,13 +1911,19 @@ impl Plugin for Swarm {
         })
     }
     fn session_end(&self, _: &Session) {
-        if let Some(r) = self.shared.lock().unwrap().running.as_ref() {
+        let mut shared = self.shared.lock().unwrap();
+        if let Some(r) = shared.running.as_ref() {
             r.members.iter().for_each(|m| m.kill.store(true, Ordering::Relaxed));
             let deadline = Instant::now() + Duration::from_secs(3);
             while r.members.iter().any(|m| *m.state.lock().unwrap() != State::Killed) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
+        // And this process is no longer holding that swarm. `/new` and `/resume` end a conversation the same
+        // way quitting does, and a board left in memory belonged to the conversation that raised it: the next
+        // one would have shown somebody else's members under `/swarm board` and offered to stop threads that
+        // were already dead. Its files stay on disk, where `/swarm board ID` can still reach them.
+        shared.running = None;
     }
 }
 
@@ -1452,9 +1991,17 @@ mod tests {
         let posts = vec![at("parser", 10, None), at("verifier", 20, Some("accepted"))];
         assert!(outstanding(&posts, &watches).is_empty(), "accepted after the work: done");
 
-        // It accepted, and then the worker changed something.
+        // It accepted, and then the worker asked it to look again: the acceptance no longer covers the work.
+        let mut again = at("parser", 30, None);
+        again.to = vec!["verifier".into()];
+        let posts = vec![at("parser", 10, None), at("verifier", 20, Some("accepted")), again];
+        assert_eq!(outstanding(&posts, &watches).len(), 1, "an acceptance does not cover work put in front of it afterwards");
+
+        // But the worker talking to the coordinator does not reopen it. This is the loop the gate used to
+        // cause: "acknowledged, nothing further needed" looked exactly like new work, so the coordinator asked
+        // for another acceptance, which drew another acknowledgement.
         let posts = vec![at("parser", 10, None), at("verifier", 20, Some("accepted")), at("parser", 30, None)];
-        assert_eq!(outstanding(&posts, &watches).len(), 1, "an acceptance does not cover work done after it");
+        assert!(outstanding(&posts, &watches).is_empty(), "a reply to the coordinator is not a request to re-verify");
 
         // Rejection is not acceptance.
         let posts = vec![at("parser", 10, None), at("verifier", 20, Some("rejected"))];
@@ -1465,6 +2012,64 @@ mod tests {
 
         // A member that has not said anything yet is not holding the gate shut.
         assert!(outstanding(&[at("verifier", 5, None)], &watches).is_empty());
+    }
+
+    /// A post is a message to colleagues; the work goes in a file. Unbounded, members pasted whole files into
+    /// the board, and every one of those lands in the context of every member the post names and wakes them to
+    /// read it — the configuration Hugging Face measured as scoring below four independent attempts.
+    #[test]
+    fn a_board_post_cannot_be_a_whole_file() {
+        assert!(within_a_post("the tests pass").is_ok());
+        let refused = within_a_post(&"x".repeat(MAX_POST + 1)).expect_err("a file is not a post");
+        assert!(refused.contains("artifact_write"), "it says where the long part goes: {refused}");
+        // But the board itself still takes a long one: that is how a member is handed its brief, and a
+        // coordinator with a lot to say about a job must still be able to create the worker that does it.
+        let dir = std::env::temp_dir().join(format!("bla-post-{}", crate::util::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let board = Board { dir: dir.clone() };
+        let long_brief = format!("Brief for @parser: {}", "detail ".repeat(400));
+        assert!(board.post(COORDINATOR, &["parser".to_string()], &long_brief, false).is_ok(), "a brief is not capped");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Anything a page lists has to be stoppable from that page. A member is a thread the coordinator owns
+    /// rather than a row in the job table, so pressing `k` on it used to print instructions for typing a
+    /// different command instead of ending it.
+    #[test]
+    fn a_member_can_be_stopped_by_the_id_its_page_shows() {
+        let id = format!("member-stop-{}", crate::util::random_hex(6));
+        let kill = Arc::new(AtomicBool::new(false));
+        stoppers().lock().unwrap().push((id.clone(), kill.clone()));
+        assert!(stop_member("nothing-by-this-name").is_none(), "only a member this process is running");
+        assert!(stop_member(&id).is_some());
+        assert!(kill.load(Ordering::Relaxed), "the switch is thrown");
+        assert!(stop_member(&id).unwrap().contains("already"), "a second press says so rather than pretending to act");
+        stoppers().lock().unwrap().retain(|(k, _)| k != &id);
+    }
+
+    /// A post's text stays under its own heading. Handed to the screen unwrapped, the second half of a long
+    /// post came back at column zero, against the margin, and the page stopped being readable at all.
+    #[test]
+    fn a_long_post_wraps_under_its_own_indent() {
+        let p = Post {
+            n: 2,
+            seq: 2,
+            about: None,
+            verdict: Some("accepted".into()),
+            from: "verifier".into(),
+            to: vec!["coordinator".into()],
+            text: "word ".repeat(60),
+            time: 0,
+            private: false,
+        };
+        let text = said(&p, 0, 60);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].contains("@verifier#2 → @coordinator"), "{text}");
+        assert!(lines[0].contains("[ACCEPTED]"), "a verdict goes where the eye already is: {text}");
+        assert!(lines.len() > 1, "a long post has a body: {text}");
+        assert!(lines[1..].iter().all(|l| l.starts_with("        ")), "every later line keeps the indent: {text}");
+        assert!(lines.iter().all(|l| l.chars().count() <= 60), "and nothing runs past the page: {text}");
+        assert!(text.contains("… "), "the rest is folded away, not printed: {text}");
     }
 
     /// A reply names the question it answers, so an asker can tell its answer from anything else being said.
@@ -1565,5 +2170,270 @@ mod tests {
         assert_eq!(posts[1].text, "Third");
         assert_eq!(posts[1].n, 2, "still the coordinator's second post, not renumbered to the first");
         let _ = std::fs::remove_dir_all(dir);
+    }
+    /// A scratch folder of boards: `(id, title, owner, last post)`. The last post's time is set on the file, since
+    /// that is what places a board in the list.
+    fn boards_on_disk(boards: &[(&str, &str, Option<&str>, u64)]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("bla-boards-{}", crate::util::random_hex(6)));
+        for (id, title, owner, touched) in boards {
+            let dir = root.join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("title"), title).unwrap();
+            if let Some(owner) = owner {
+                std::fs::write(dir.join("owner"), owner).unwrap();
+            }
+            let board = Board { dir: dir.clone() };
+            board.post(COORDINATOR, &["scout".into()], &format!("Brief for @scout: look into {title}"), false).unwrap();
+            board.post("scout", &[COORDINATOR.into()], "Found it.", false).unwrap();
+            board.set_state("scout", "waiting", "alias-code", "");
+            let file = std::fs::File::options().write(true).open(dir.join("board.jsonl")).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(*touched)).unwrap();
+        }
+        root
+    }
+
+    /// The bug: `/swarm board` read only what this process was running, so a conversation that was not coordinating
+    /// right then — a new one, or one resumed after its swarm had finished — printed "No swarm" with boards on disk.
+    #[test]
+    fn a_conversation_finds_the_board_it_raised_after_it_has_gone_and_come_back() {
+        let root = boards_on_disk(&[
+            ("20261216-010000-aaaa", "Older job", Some("session-mine"), 1_000),
+            ("20261216-020000-bbbb", "Someone else's job", Some("session-other"), 3_000),
+            ("20261216-030000-cccc", "My newer job", Some("session-mine"), 2_000),
+            ("20261216-040000-dddd", "A board from before owners were recorded", None, 500),
+        ]);
+        let boards = boards_in(&root);
+        let order: Vec<&str> = boards.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(order, ["20261216-020000-bbbb", "20261216-030000-cccc", "20261216-010000-aaaa", "20261216-040000-dddd"], "newest post first");
+
+        // Nothing running here, and this conversation raised two: its most recent one.
+        let mine = vec!["session-mine".to_string()];
+        let shown = which_board(None, &boards, &mine, "").unwrap();
+        assert_eq!(shown, Shown::Saved(&boards[1]), "its own, not the newest on the machine");
+        let text = saved_board_text(&boards[1], 40);
+        assert!(text.contains("Swarm: My newer job"), "{text}");
+        assert!(text.contains("2 posts · 2 talking"), "the counts come first: {text}");
+        // Who and when on one line, what they said indented under it.
+        assert!(text.contains("@coordinator#1 → @scout"), "the senders keep their format: {text}");
+        assert!(text.contains("Brief for @scout: look into My newer job"), "{text}");
+        assert!(text.contains("@scout#1 → @coordinator"), "{text}");
+        assert!(text.contains("Found it."), "{text}");
+        assert!(text.contains("@scout          waiting  alias-code  last post #1"), "who was on it: {text}");
+        // A board read back from disk does not know who verifies whom, so it says nothing about it rather than
+        // implying nothing was being verified.
+        assert!(!text.contains("Verification"), "{text}");
+
+        // A conversation that never raised one is not handed someone else's.
+        assert_eq!(which_board(None, &boards, &["session-new".to_string()], "").unwrap(), Shown::List);
+        // What it is running now wins over what it raised before.
+        assert_eq!(which_board(Some("20261216-050000-eeee"), &boards, &mine, "").unwrap(), Shown::Live);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A conversation with no board of its own is told which exist, how recent, and how to read one: not left at
+    /// a dead end.
+    #[test]
+    fn with_no_board_of_its_own_it_says_which_boards_there_are() {
+        let root = boards_on_disk(&[("20261216-020000-bbbb", "Read the trace merger", None, 10_000), ("20261216-010000-aaaa", "Scan a template", None, 6_400)]);
+        let boards = boards_in(&root);
+        let text = listing(&boards, 10_000 + 180);
+        assert!(text.contains("20261216-020000-bbbb  3 min ago"), "name and how recent: {text}");
+        assert!(text.contains("Read the trace merger"), "{text}");
+        assert!(text.contains("20261216-010000-aaaa  1 h ago"), "{text}");
+        assert!(text.contains("2 posts"), "{text}");
+        assert!(text.contains("/swarm board ID"), "and how to read one: {text}");
+        assert!(text.find("bbbb").unwrap() < text.find("aaaa").unwrap(), "newest first: {text}");
+        assert!(!text.contains("No swarm in this conversation"), "the dead end is gone: {text}");
+
+        // Nothing on disk at all says so, and still says what to do.
+        let nothing = listing(&[], 0);
+        assert!(nothing.contains("/swarm TASK"), "{nothing}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Asking for a board by name reads that one, whoever raised it, and a part of an id is enough when it is only
+    /// one board's.
+    #[test]
+    fn a_board_can_be_asked_for_by_a_part_of_its_id() {
+        let root = boards_on_disk(&[("20261216-020000-bbbb", "B", None, 2), ("20261216-010000-aaaa", "A", Some("session-other"), 1), ("20261217-010000-aaab", "C", None, 3)]);
+        let boards = boards_in(&root);
+        assert_eq!(find_board(&boards, "20261216-010000-aaaa").unwrap().title, "A", "the whole id");
+        assert_eq!(find_board(&boards, "bbbb").unwrap().title, "B", "the end of it");
+        assert_eq!(which_board(None, &boards, &[], "bbbb").unwrap(), Shown::Saved(&boards[1]), "read here although it belongs to nobody");
+        assert_eq!(which_board(Some("20261216-020000-bbbb"), &boards, &[], "bbbb").unwrap(), Shown::Live, "the running one is read live");
+        let many = find_board(&boards, "aaa").unwrap_err();
+        assert!(many.contains("20261216-010000-aaaa") && many.contains("20261217-010000-aaab"), "an ambiguous part names what it could mean: {many}");
+        assert!(find_board(&boards, "zzzz").unwrap_err().contains("No board matches zzzz"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A member as `add_member` makes one, without the thread that would run it: nothing here starts a process.
+    fn member_named(name: &str, verifies: Vec<String>) -> Member {
+        Member {
+            name: name.into(),
+            models: vec!["alias-code".into()],
+            on: Arc::default(),
+            mode: "accept-edits".into(),
+            folder: PathBuf::new(),
+            worktree: false,
+            state: Arc::new(Mutex::new(State::Waiting)),
+            kill: Arc::new(AtomicBool::new(false)),
+            doing: Arc::default(),
+            tokens: Arc::default(),
+            verifies,
+            held: None,
+        }
+    }
+
+    /// The bug, found by running a real swarm: `agent` read `verifies`, `worktree` and `model` for a named agent but
+    /// never listed them, so the model could not know they were there. Every verifier it added was a plain member,
+    /// `swarm_done` had nothing to wait for and answered "Verified." to work nobody had checked.
+    #[test]
+    fn the_agent_tool_lists_what_a_named_agent_can_be_given() {
+        let tool = AgentTool { shared: Arc::default(), model: "alias-code".into(), max_agents: 8, max_depth: 1 };
+        let schema = tool.parameters();
+        let listed = schema["properties"].as_object().expect("properties");
+        for key in ["description", "prompt", "kind", "name", "verifies", "worktree", "model"] {
+            assert!(listed.contains_key(key), "{key} is not in the schema, so a model cannot pass it");
+        }
+        // An agent is always asynchronous: there must be no way to ask for one that holds up the turn, and
+        // therefore the user, for as long as it takes.
+        assert!(!listed.contains_key("wait"), "waiting for an agent must not be offerable");
+        assert!(tool.description().contains("background"), "and the tool has to say so: {}", tool.description());
+        assert_eq!(listed["verifies"]["type"], "array");
+        assert_eq!(listed["worktree"]["type"], "boolean");
+        // What the coordinator is told to do has to be something it can do with the tool it has.
+        for word in ["`verifies`", "worktree: true"] {
+            assert!(GUIDE.contains(word), "the guide no longer says {word}");
+        }
+        let required = schema["required"].as_array().expect("required");
+        assert!(!required.iter().any(|r| r == "verifies" || r == "worktree" || r == "model"), "they are for a named agent only");
+    }
+
+    /// A model writes a list as an array or as a sentence, with or without `@`, in any case.
+    #[test]
+    fn verifies_is_read_the_way_a_model_writes_it() {
+        assert_eq!(verifies_arg(&json!({"verifies": ["fix-1", "@Fix-2"]})), ["fix-1", "fix-2"]);
+        assert_eq!(verifies_arg(&json!({"verifies": "@fix-1, fix-2 api"})), ["fix-1", "fix-2", "api"]);
+        assert!(verifies_arg(&json!({"verifies": []})).is_empty());
+        assert!(verifies_arg(&json!({"verifies": ["", "@"]})).is_empty(), "nothing to check is nothing declared");
+        assert!(verifies_arg(&json!({})).is_empty());
+        assert!(verifies_arg(&json!({"verifies": 3})).is_empty());
+        assert_eq!(to_arg(&json!({"to": "all, coordinator"})), ["all", "coordinator"], "posts still read their recipients the same way");
+    }
+
+    /// The gate through the tool itself: a verifier declared with `verifies` stops `swarm_done` until it accepts, and
+    /// a verifier that was never declared stops nothing — which is how the swarm behaved before the schema listed it.
+    #[test]
+    fn swarm_done_waits_for_the_verifier_the_coordinator_declared() {
+        let dir = std::env::temp_dir().join(format!("bla-swarm-{}", crate::util::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let board = Board { dir: dir.clone() };
+        let run = |members: Vec<Member>| {
+            let running = Running { id: "x".into(), board: board.clone(), cwd: dir.clone(), members, seen: 0 };
+            let done = Done { shared: Arc::new(Mutex::new(Shared { running: Some(running) })) };
+            let cancel = AtomicBool::new(false);
+            done.run(&json!({}), &ToolCtx { cwd: &dir, cancel: &cancel })
+        };
+        let declared = || vec![member_named("fix-1", Vec::new()), member_named("verifier", verifies_arg(&json!({"verifies": ["@fix-1"]})))];
+
+        board.post(COORDINATOR, &["fix-1".into()], "Brief", false).unwrap();
+        board.post("fix-1", &[COORDINATOR.into(), "verifier".into()], "Done, please check", false).unwrap();
+
+        // The verifier was added without saying what it checks: nothing is waited for.
+        let undeclared = run(vec![member_named("fix-1", Vec::new()), member_named("verifier", Vec::new())]);
+        assert!(!undeclared.is_error, "{}", undeclared.content);
+
+        // Declared, and it has not accepted.
+        let waiting = run(declared());
+        assert!(waiting.is_error && waiting.content.contains("@verifier has not accepted @fix-1"), "{}", waiting.content);
+
+        // A rejection is not an acceptance.
+        board.post_full("verifier", &["fix-1".into()], "The file is empty", false, None, Some("rejected".into())).unwrap();
+        assert!(run(declared()).is_error);
+
+        // Accepted.
+        board.post_full("verifier", &[COORDINATOR.into()], "Checked", false, None, Some("accepted".into())).unwrap();
+        let accepted = run(declared());
+        assert!(!accepted.is_error, "{}", accepted.content);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Found by running a real swarm: the verifier addressed its acceptance to the workers it had checked, each woke,
+    /// said it had noted it, and `swarm_done` took that as work done after the acceptance and refused.
+    #[test]
+    fn an_acceptance_does_not_wake_the_workers_but_a_rejection_does() {
+        let asked = || vec!["fix-1".to_string(), "@fix-2".to_string()];
+        assert_eq!(verdict_recipients(true, asked()), [COORDINATOR], "nobody else is woken to acknowledge it");
+        assert_eq!(verdict_recipients(false, asked()), ["fix-1", "fix-2", COORDINATOR], "the workers must hear what is wrong");
+        assert_eq!(verdict_recipients(false, vec!["@coordinator".into(), "fix-1".into()]), [COORDINATOR, "fix-1"], "never twice");
+        assert_eq!(verdict_recipients(false, Vec::new()), [COORDINATOR], "a rejection with no one named still reaches the coordinator");
+
+        // On the board it is what makes the gate hold: the acceptance is the last word about the work.
+        let dir = std::env::temp_dir().join(format!("bla-swarm-{}", crate::util::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let board = Board { dir: dir.clone() };
+        board.post("fix-1", &[COORDINATOR.into(), "verifier".into()], "Done", false).unwrap();
+        let tool = MemberVerdict { board: board.clone(), name: "verifier".into() };
+        let cancel = AtomicBool::new(false);
+        let said = tool.run(&json!({"accepted": true, "text": "Checked", "to": ["fix-1"]}), &ToolCtx { cwd: &dir, cancel: &cancel });
+        assert!(!said.is_error, "{}", said.content);
+        let posts = board.posts();
+        let verdict = posts.last().unwrap();
+        assert_eq!(verdict.verdict.as_deref(), Some("accepted"));
+        assert!(!verdict.for_member("fix-1"), "fix-1 is not woken by being accepted");
+        assert!(verdict.for_member(COORDINATOR));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The worktree arguments are reachable again, so what they promise has to hold: a member gets its own branch, removing
+    /// it refuses while there is uncommitted work, and once that is committed the folder goes and the branch stays.
+    #[test]
+    fn removing_a_worktree_member_keeps_its_branch_and_refuses_unsaved_work() {
+        let root = std::env::temp_dir().join(format!("bla-swarm-{}", crate::util::random_hex(6)));
+        let (repo, board) = (root.join("repo"), root.join("board"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("README.md"), "hi").unwrap();
+        let sh = |dir: &Path, args: &[&str]| git(dir, &[&["-c", "user.email=t@example.com", "-c", "user.name=t"], args].concat()).unwrap();
+        sh(&repo, &["init", "-q"]);
+        sh(&repo, &["add", "."]);
+        sh(&repo, &["commit", "-qm", "init"]);
+
+        let folder = add_worktree(&repo, &board, "the-swarm", "fix-1").unwrap();
+        assert!(folder.join("README.md").exists(), "a checkout of the repository");
+        assert!(sh(&repo, &["branch", "--list", "swarm/the-swarm/fix-1"]).contains("swarm/the-swarm/fix-1"));
+
+        let mut member = member_named("fix-1", Vec::new());
+        member.worktree = true;
+        member.folder = folder.clone();
+        // Already stopped, as a member is by the time it is removed: no thread here to wait for.
+        *member.state.lock().unwrap() = State::Killed;
+
+        std::fs::write(folder.join("one.txt"), "one").unwrap();
+        let refused = remove(&member, false, "the-swarm").unwrap_err();
+        assert!(refused.contains("uncommitted"), "{refused}");
+        assert!(folder.join("one.txt").exists(), "nothing was thrown away");
+
+        sh(&folder, &["add", "one.txt"]);
+        sh(&folder, &["commit", "-qm", "one"]);
+        let said = remove(&member, false, "the-swarm").unwrap();
+        assert!(said.contains("swarm/the-swarm/fix-1"), "{said}");
+        assert!(!folder.exists(), "the worktree is gone");
+        assert_eq!(sh(&repo, &["show", "swarm/the-swarm/fix-1:one.txt"]), "one", "its work is on the branch");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// What `claim` writes is what `owned_by` reads, and a board without one belongs to nobody.
+    #[test]
+    fn a_board_remembers_who_raised_it() {
+        let root = boards_on_disk(&[("20261216-010000-aaaa", "Claimed", None, 1), ("20261216-020000-bbbb", "Unclaimed", None, 2)]);
+        claim(&root.join("20261216-010000-aaaa"), Some("session-20261216-0100-me".into())).unwrap();
+        claim(&root.join("20261216-020000-bbbb"), None).unwrap();
+        let boards = boards_in(&root);
+        let mine = vec!["session-20261216-0100-me".to_string()];
+        assert_eq!(owned_by(&boards, &mine).map(|b| b.title.as_str()), Some("Claimed"));
+        assert!(boards.iter().find(|b| b.title == "Unclaimed").unwrap().owner.is_none(), "no id, no owner file");
+        assert!(owned_by(&boards, &[]).is_none());
+        let _ = std::fs::remove_dir_all(root);
     }
 }

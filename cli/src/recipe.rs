@@ -35,6 +35,15 @@ pub struct Member {
     /// Which phase it belongs to. A label a viewer can draw; the engine does not schedule on it.
     #[serde(default)]
     pub phase: Option<String>,
+    /// Hold it asleep until something is addressed to it, instead of starting it on its brief.
+    ///
+    /// A member starts when a post names it, and being handed its brief *is* such a post — so a team whose work
+    /// depends on the coordinator doing something first woke up immediately and found nothing to do. The proof
+    /// team showed it plainly: all four members reported "no proof projects yet" before the statement had been
+    /// locked, four model requests spent on saying there was nothing to say. With this, the brief is kept and
+    /// given to the member on its first real wake-up instead.
+    #[serde(default)]
+    pub wait: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -167,6 +176,7 @@ const PROOF: &str = r#"{
   "members": [
     {
       "name": "prover-1",
+      "wait": true,
       "brief": "Prove the locked statement with automation and library search: lean_search for Mathlib lemmas, then lean_check. You own Proof.lean. Post lemmas you prove so prover-2 can use them.",
       "model": "alias-code",
       "mode": "yolo",
@@ -174,6 +184,7 @@ const PROOF: &str = r#"{
     },
     {
       "name": "prover-2",
+      "wait": true,
       "brief": "Prove the same statement a different way: induction, an explicit construction, or decomposition into lemmas. Do not edit Proof.lean, which prover-1 owns; post what you prove. If you find a counterexample, say so at once.",
       "model": "alias-huge",
       "mode": "yolo",
@@ -181,6 +192,7 @@ const PROOF: &str = r#"{
     },
     {
       "name": "reviewer",
+      "wait": true,
       "brief": "Read the diffs and the ledger. Check that what is claimed is what was locked, that nothing rests on sorry, and that proof_verify accepted it. Accept with board_verdict only then.",
       "model": "alias-large",
       "mode": "yolo",
@@ -189,6 +201,7 @@ const PROOF: &str = r#"{
     },
     {
       "name": "writer",
+      "wait": true,
       "brief": "Once the reviewer accepts, write the idea of the proof in plain words for someone who knows the area but not this proof. Use artifact_write and post the path. Do not change any Lean file.",
       "model": "alias-large",
       "mode": "plan",
@@ -288,6 +301,17 @@ mod tests {
             assert!(!recipe.title.trim().is_empty(), "{} has no title", recipe.name);
             assert!(recipe.members.iter().any(|m| !m.verifies.is_empty()), "{} has nobody verifying anything", recipe.name);
         }
+    }
+
+    /// The proof team can do nothing until the statement is locked, and being handed a brief is what starts a
+    /// member — so every one of them woke at once, found no project, and spent a model request saying so.
+    #[test]
+    fn the_proof_team_waits_for_the_statement_to_be_locked() {
+        let proof = built_in().into_iter().find(|r| r.name == "proof").unwrap();
+        assert!(proof.members.iter().all(|m| m.wait), "nobody on a proof team starts before there is a claim");
+        // The review team has its work in front of it from the first moment, so it does not wait.
+        let review = built_in().into_iter().find(|r| r.name == "review").unwrap();
+        assert!(review.members.iter().all(|m| !m.wait));
     }
 
     /// The proof recipe is the one the whole refactor was meant to make expressible. Two provers on different

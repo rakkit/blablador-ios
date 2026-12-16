@@ -52,7 +52,7 @@ The [command map](../../docs/commands.md) shows which spellings work in graphica
 | --- | --- |
 | Start fresh or return to a conversation | `/new`, `/sessions`, `/resume` (a picker, or `/resume ID`) |
 | Name the session | `/rename NAME`, or `/rename --reset` for the automatic title |
-| See where the session stands | `/status` (session, model, context and permissions), `/context` (how full the window is) |
+| See where the session stands | `/status` (session ID, agent ID, model, context and permissions), `/context` (how full the window is) |
 | See or change settings | `/config` — each setting and which file it came from; `/autocompact` opens the window size directly |
 | See what has been spent | `/usage` (this session, and the rate limits bla has run into), `/stats` (a calendar of active days, and tokens a day by model) |
 | Inspect or change the model | `/models`, `/model ID`, `/effort` (a list of levels) or `/effort high` |
@@ -64,6 +64,7 @@ The [command map](../../docs/commands.md) shows which spellings work in graphica
 | Ask the Clef decision model | `/decide`, then follow the prompts. Press Enter on an empty line to finish. |
 | Restore files changed by the last turn | `/undo` for checkpointed edits |
 | Summarize older messages | `/compact` |
+| Ask something on the side | `/btw QUESTION` — answered from the conversation, and kept out of it, so it costs nothing later |
 | Report a problem or suggest something | `/feedback` opens a GitHub issue with your version and platform filled in |
 | Stop the answer or quit | Esc or Ctrl-C to stop, Ctrl-C twice or Ctrl-D to quit |
 
@@ -91,9 +92,15 @@ Enter queues a message for the next turn. Up in an empty input takes the last qu
 editing. `/steer TEXT` supplies a correction at the next step without stopping the answer. Ctrl-X Ctrl-S
 sends the current input as a steer, or the oldest queued message if the input is empty.
 
-Ask the agent to start a long build in the background. `/jobs` shows the status. The agent can read
-the output or stop the job. The session closes remaining shell jobs when it ends.
-For parallel work with other agents see [subagents and swarms](plugins.md#subagents-and-swarms).
+A command the agent runs appears with its output as it goes. **Ctrl-B** moves it to the background and gives
+you the conversation back — the turn ends there, and a message arrives when the job exits. Use Ctrl-X Ctrl-B if
+your terminal multiplexer has taken Ctrl-B, or click the hint on the line. Asking for a long build in the
+background to begin with does the same thing without the wait.
+
+`/jobs` lists everything running or finished — commands, agents and timers — with ↑↓ to move, `k` to stop the one
+under the cursor and Enter to open an agent's conversation. Quitting with something still running asks whether to
+stop it or leave it; left running, it carries on after bla closes, its output is kept, and the next session here
+says what it found. For agents, teams and what else can run asynchronously see [agents](plugins.md#agents).
 
 ## Voice
 
