@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+
 use std::time::Duration;
 
 /// Longer than this and waiting is worse than trying elsewhere: the caller is told to pick another model.
@@ -149,7 +149,9 @@ pub fn held_for(model: &str) -> Option<Duration> {
     (until > now).then(|| Duration::from_secs(until - now))
 }
 
-/// What a caller should do before sending to `model`.
+/// What a caller should do before sending to `model`: the policy the engine follows with `held_for` and
+/// `PATIENCE`, written out so the tests can say it plainly.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Advice {
     /// Nothing known against it.
@@ -160,6 +162,7 @@ pub enum Advice {
     Elsewhere(Duration),
 }
 
+#[cfg(test)]
 pub fn advise(model: &str) -> Advice {
     match held_for(model) {
         None => Advice::Go,
@@ -168,22 +171,6 @@ pub fn advise(model: &str) -> Advice {
     }
 }
 
-/// Sits out a short hold, giving up early if the user cancels. Returns whether the model is clear now. Only an
-/// agent should call this: a conversation someone is watching would rather be told than silently paused.
-pub fn hold(model: &str, cancel: &AtomicBool) -> bool {
-    loop {
-        match advise(model) {
-            Advice::Go => return true,
-            Advice::Elsewhere(_) => return false,
-            Advice::Wait(_) => {
-                if cancel.load(Ordering::Relaxed) {
-                    return false;
-                }
-                std::thread::sleep(Duration::from_millis(500));
-            }
-        }
-    }
-}
 
 /// The models under a hold right now, longest first, for a page or a viewer to show.
 pub fn waiting() -> Vec<(String, Duration)> {
@@ -279,14 +266,6 @@ mod tests {
         assert!(!waiting().iter().any(|(name, _)| name.trim().is_empty()));
     }
 
-    /// Waiting must answer to the user's cancel rather than sleeping out the hold.
-    #[test]
-    fn cancelling_stops_the_wait() {
-        let m = model("cancel");
-        refused(&m, Some(30));
-        let cancel = AtomicBool::new(true);
-        assert!(!hold(&m, &cancel));
-    }
 
     /// A model that was never held does not get a line every time it answers: this file is for refusals.
     #[test]

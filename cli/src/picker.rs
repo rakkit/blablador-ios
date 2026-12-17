@@ -131,7 +131,7 @@ pub fn spell_duration(seconds: i64) -> String {
 }
 
 /// `~/.bla` holds the user's global settings, so it must not make the whole home folder one project.
-fn project_of(cwd: &Path) -> std::path::PathBuf {
+pub fn project_of(cwd: &Path) -> std::path::PathBuf {
     let root = crate::config::project_root(cwd);
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     if home.as_deref() == Some(root.as_path()) && !root.join(".git").exists() { cwd.to_path_buf() } else { root }
@@ -250,6 +250,10 @@ pub struct Panel {
     pub choosing: Option<usize>,
     pub focus: Focus,
     pub notice: String,
+    /// A list only to read through, like /agents: its entries cannot be stopped or gone to, so neither key is offered.
+    pub read_only: bool,
+    /// A deletion asked for once: the id it is for. The second `k` on the same entry deletes; any other key keeps it.
+    pub confirm: Option<String>,
 }
 
 impl Panel {
@@ -263,7 +267,20 @@ impl Panel {
         // bar, so leaving focus on it means the first ←→ does nothing at all and the page looks dead — which
         // is how /jobs opened: on a row of pages nobody could reach.
         let focus = if tabs.len() < 2 && tabs.first().is_some_and(|t| t.views.len() > 1) { Focus::Views } else { Focus::Tabs };
-        Panel { title: title.into(), tabs, tab: 0, sub: 0, period: 0, selected: 0, scroll: 0, choosing: None, focus, notice: String::new() }
+        Panel {
+            title: title.into(),
+            tabs,
+            tab: 0,
+            sub: 0,
+            period: 0,
+            selected: 0,
+            scroll: 0,
+            choosing: None,
+            focus,
+            notice: String::new(),
+            read_only: false,
+            confirm: None,
+        }
     }
 
     /// Opens on the page with this name, wherever it is, so stepping into something from elsewhere lands on
@@ -403,6 +420,16 @@ impl Panel {
         self.entries().get(self.selected).map(|(id, _)| id.to_string())
     }
 
+    /// The line the entry under the cursor shows, which says whether it is on or off.
+    fn picked_label(&self) -> &str {
+        self.entries().get(self.selected).map(|(_, label)| *label).unwrap_or_default()
+    }
+
+    /// The lowest level of this page that has something to operate: its list or settings, else its views, else its bar.
+    fn deepest(&self) -> Focus {
+        *self.levels().last().unwrap_or(&Focus::Tabs)
+    }
+
     fn settings(&self) -> Vec<&Setting> {
         self.current().iter().flat_map(|(_, rows)| rows).filter_map(|r| match r {
             Row::Set(s) => Some(s),
@@ -464,6 +491,28 @@ impl Panel {
             }
         }
         out
+    }
+}
+
+/// The key that picks a section, for the footer: "1-6" on a page of six.
+const SECTION_KEYS: [&str; 9] = ["1", "1-2", "1-3", "1-4", "1-5", "1-6", "1-7", "1-8", "1-9"];
+
+/// What Enter and k do to an entry, by what it is, as the footer says it. None: the key does nothing there, so it is
+/// not offered. Every page's entries are named `kind:what`, and the kind decides.
+fn entry_keys(id: &str, label: &str) -> (Option<&'static str>, Option<&'static str>) {
+    // The row ends with its state after the last "·".
+    let toggle = if label.rsplit('·').next().map(str::trim) == Some("off") { "Turn on" } else { "Turn off" };
+    match id.split_once(':').map(|(kind, _)| kind).unwrap_or_default() {
+        "agent" => (Some("Go to"), Some("Stop")),
+        "job" => (None, Some("Stop")),
+        "work" => (Some("Show"), Some("Delete")),
+        "package" => (Some(toggle), Some("Uninstall")),
+        "plugin" | "skill" | "agent-type" | "mcp" => (Some(toggle), None),
+        "memory" => (None, Some("Forget")),
+        "memory-all" => (None, Some("Forget all")),
+        // Built in (always on), and /agents' types: there to read.
+        "fixed" | "type" => (None, None),
+        _ => (Some("Go to"), Some("Stop")),
     }
 }
 
@@ -577,7 +626,32 @@ fn tab_bar(names: &[&str], chosen: usize, width: usize, focused: bool) -> ratatu
 
 /// The rows of the page as drawn, shared by the panel window and the printed `/context`, so the two can
 /// never drift apart. `logo` is (width, height, lines already used) when the mascot is taking up the corner.
+/// How wide a setting's label is, and so where every value on a settings page starts.
+const SET_LABEL: usize = 30;
+
 pub fn body_lines(panel: &Panel, width: usize, roomy: bool, logo: Option<(usize, usize, usize)>) -> Vec<ratatui::text::Line<'static>> {
+    body_and_cursor(panel, width, roomy, logo).0
+}
+
+/// The body, and where the highlighted row is in it: from its own line to the end of what it shows under itself
+/// (an entry's details, a setting's scale). For the last control the end is the end of the page, so being on it
+/// shows whatever comes after it, as far as it fits.
+fn body_and_cursor(panel: &Panel, width: usize, roomy: bool, logo: Option<(usize, usize, usize)>) -> (Vec<ratatui::text::Line<'static>>, Option<(usize, usize)>) {
+    let has_settings = !panel.settings().is_empty();
+    let controls = panel.in_body_count();
+    // Readings line their values up in one column, as wide as their longest label needs.
+    let pair_width = panel
+        .current()
+        .iter()
+        .flat_map(|(_, rows)| rows)
+        .filter_map(|r| match r {
+            Row::Pair(label, _) => Some(label.chars().count()),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+        .max(13);
+    let mut cursor: Option<(usize, usize)> = None;
     use ratatui::style::{Color, Modifier, Style};
     use ratatui::text::{Line, Span};
     let bold = Style::default().add_modifier(Modifier::BOLD);
@@ -597,7 +671,14 @@ pub fn body_lines(panel: &Panel, width: usize, roomy: bool, logo: Option<(usize,
                 _ => width,
             };
             match row {
-                Row::Pair(label, value) => body.push(Line::from(vec![Span::styled(format!("   {label:<13} "), dim), Span::raw(clip(&plain(value), avail.saturating_sub(17)))])),
+                // On a page with settings the readings use the settings' label width, so every value starts in one
+                // column; two columns side by side made the eye jump between them.
+                Row::Pair(label, value) => {
+                    // A setting's line is a space, a two-wide marker and the label, so its value starts at 3 + SET_LABEL.
+                    let head = if has_settings { format!("   {label:<SET_LABEL$}") } else { format!("   {label:<pair_width$} ") };
+                    let used = head.chars().count();
+                    body.push(Line::from(vec![Span::styled(head, dim), Span::raw(clip(&plain(value), avail.saturating_sub(used)))]))
+                }
                 Row::Note(text) => body.extend(wrap(&plain(text), avail.saturating_sub(4)).into_iter().map(|part| Line::styled(format!("   {part}"), dim))),
                 Row::Blocks(blocks) => body.extend(block_lines(blocks, avail)),
                 Row::Grid(pairs) => body.extend(grid_lines(pairs, avail)),
@@ -609,36 +690,55 @@ pub fn body_lines(panel: &Panel, width: usize, roomy: bool, logo: Option<(usize,
                     let on = here == panel.selected && panel.focus.in_body();
                     let marker = if on { "❯ " } else { "  " };
                     let style = if on { Style::default().fg(Color::Black).bg(a_colour()).add_modifier(Modifier::BOLD) } else { Style::default() };
+                    let start = body.len();
                     body.push(Line::from(vec![Span::styled(format!(" {marker}"), dim), Span::styled(clip(&plain(label), avail.saturating_sub(4)), style)]));
                     // Only the one you are on explains itself; the rest stay one line each, so a long list
                     // still fits and still reads.
                     if on {
                         for line in detail {
-                            body.extend(wrap(&plain(line), avail.saturating_sub(6)).into_iter().map(|part| Line::styled(format!("      {part}"), dim)));
+                            // The room each line has, not the room the entry's first line had: below the mascot, the
+                            // whole width. Kept from the first line, the details stayed squeezed into half the page.
+                            let room = match logo {
+                                Some((logo_width, logo_height, used)) if body.len() + used < logo_height => width.saturating_sub(logo_width + 3),
+                                _ => width,
+                            };
+                            body.extend(wrap(&plain(line), room.saturating_sub(6)).into_iter().map(|part| Line::styled(format!("      {part}"), dim)));
                         }
+                        cursor = Some((start, body.len()));
                     }
                 }
                 Row::Set(setting) => {
                     let here = settable;
                     settable += 1;
                     let on = here == panel.selected && panel.focus.in_body();
-                    let marker = if on { "❯ " } else { "  " };
-                    let label = Style::default().fg(if on { Color::Cyan } else { Color::Reset }).add_modifier(if on { Modifier::BOLD } else { Modifier::empty() });
-                    body.push(Line::from(vec![
-                        Span::styled(format!(" {marker}{:<30}", setting.label), label),
-                        Span::raw(clip(&plain(&setting.value), avail.saturating_sub(36))),
-                        Span::styled(if setting.options.is_empty() { "" } else { " ›" }, dim),
-                    ]));
+                    let start = body.len();
+                    // The one you are on is a solid bar, the way a list's entry is: coloured text alone was too easy
+                    // to lose on a page of thirty rows.
+                    let mut spans = vec![Span::styled(if on { " ❯ " } else { "   " }, dim)];
+                    if on {
+                        spans.push(Span::styled(format!("{:<w$}", setting.label, w = SET_LABEL), Style::default().fg(Color::Black).bg(a_colour()).add_modifier(Modifier::BOLD)));
+                    } else {
+                        spans.push(Span::raw(format!("{:<w$}", setting.label, w = SET_LABEL)));
+                    }
+                    spans.push(Span::styled(clip(&plain(&setting.value), avail.saturating_sub(36)), if on { bold } else { Style::default() }));
+                    spans.push(Span::styled(if setting.options.is_empty() { "" } else { " ›" }, dim));
+                    body.push(Line::from(spans));
                     if on {
                         if let Some(choice) = panel.choosing {
                             body.extend(slider_lines(setting, choice, avail));
                         }
+                        cursor = Some((start, body.len()));
                     }
                 }
             }
         }
     }
-    body
+    // On the last control, what comes after it is part of what you are looking at: there is nothing further down to
+    // move to, so the page shows the rest of itself as far as it can while the cursor stays in view.
+    if let Some((start, _)) = cursor.filter(|_| panel.selected + 1 >= controls) {
+        cursor = Some((start, body.len()));
+    }
+    (body, cursor)
 }
 
 /// A setting's choices laid out as a scale with a marker, rather than a list to scroll: the options are
@@ -701,14 +801,20 @@ fn slider_lines(setting: &Setting, choice: usize, width: usize) -> Vec<ratatui::
 pub fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut line = String::new();
-    for word in text.split_whitespace() {
-        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width.max(10) {
+    // A word longer than a line (a path, a URL) is cut into pieces: left whole, it ran on under the mascot and off the edge.
+    let width = width.max(10);
+    let words = text.split_whitespace().flat_map(|w| {
+        let chars: Vec<char> = w.chars().collect();
+        chars.chunks(width).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>()
+    });
+    for word in words {
+        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width {
             out.push(std::mem::take(&mut line));
         }
         if !line.is_empty() {
             line.push(' ');
         }
-        line.push_str(word);
+        line.push_str(&word);
     }
     if !line.is_empty() {
         out.push(line);
@@ -1120,6 +1226,8 @@ impl Dialog {
         let accent = Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD);
         let dim = Style::default().fg(Color::DarkGray);
         let rule = Line::styled("─".repeat(width), dim);
+        // Where the page has to be for the highlighted row to show, written back once the page is drawn.
+        let mut follow = None;
         let page = if let Some(panel) = &self.panel {
             let logo = crate::tui::SMALL_LOGO;
             let logo_width = logo[0].chars().count();
@@ -1151,13 +1259,28 @@ impl Dialog {
                 let names: Vec<&str> = crate::stats::PERIODS.iter().map(|(n, _)| *n).collect();
                 lines.push(tab_bar(&names, panel.period, width, panel.focus == Focus::Dates));
             }
-            let body = body_lines(panel, width, roomy, if show_logo { Some((logo_width, logo.len(), lines.len())) } else { None });
-            // Keep the highlighted row on screen without letting the view run off the end.
-            let room = height.saturating_sub(lines.len() + 2);
-            let scroll = panel.scroll.min(body.len().saturating_sub(room.max(1)));
+            let (body, cursor) = body_and_cursor(panel, width, roomy, if show_logo { Some((logo_width, logo.len(), lines.len())) } else { None });
+            // The footer: the keys, always, and a notice on a line of its own above them. A notice used to take the keys'
+            // place, so a page that opened with one (/plugins) never said what its keys did.
+            let foot = if panel.notice.is_empty() { 1 } else { 2 };
+            let room = height.saturating_sub(lines.len() + 1 + foot);
+            // The highlighted row is always on screen, and what it shows under itself as far as that fits: the page
+            // follows it up and down, and nothing — the wheel, Page Down — can scroll it away.
+            let mut top = panel.scroll;
+            if let Some((start, end)) = cursor.filter(|_| room > 0) {
+                if end > top + room {
+                    top = end - room;
+                }
+                // Its own line wins over what is under it, with the line above it (often its heading) when it can.
+                if start < top || start >= top + room {
+                    top = start.saturating_sub(1);
+                }
+            }
+            follow = Some(top);
+            let scroll = top.min(body.len().saturating_sub(room.max(1)));
             lines.extend(body.into_iter().skip(scroll).take(room));
-            lines.truncate(height.saturating_sub(2));
-            lines.resize(height.saturating_sub(2), Line::default());
+            lines.truncate(height.saturating_sub(1 + foot));
+            lines.resize(height.saturating_sub(1 + foot), Line::default());
             lines.push(rule.clone());
             // The footer says what the arrows do *here*, because that changes with the level.
             let mut keys: Vec<(&str, &str)> = Vec::new();
@@ -1170,23 +1293,36 @@ impl Dialog {
                 }
                 Focus::Body => {
                     let listed = !panel.entries().is_empty();
-                    if listed || panel.tabs.get(panel.tab).and_then(|t| t.views.get(panel.sub)).is_some_and(|v| v.kills.is_some()) {
-                        keys.push(("k", "Stop"));
+                    // What Enter and k do to the row under the cursor, in its words; a key that does nothing there is
+                    // not offered.
+                    let (enter, kill) = if panel.read_only { (None, None) } else { panel.picked().map(|id| entry_keys(&id, panel.picked_label())).unwrap_or((None, None)) };
+                    if let Some(said) = enter {
+                        keys.push(("Enter", said));
                     }
-                    if listed {
-                        keys.push(("Enter", "Go to"));
+                    if let Some(said) = kill {
+                        keys.push(("k", said));
+                    } else if !listed && panel.tabs.get(panel.tab).and_then(|t| t.views.get(panel.sub)).is_some_and(|v| v.kills.is_some()) {
+                        keys.push(("k", "Stop"));
                     }
                     keys.push(("↑↓", if has_settings || listed { "Move" } else { "Scroll" }));
                     if has_settings {
                         keys.push(("→", "Change"));
+                    } else if listed && panel.tabs.get(panel.tab).is_some_and(|t| t.views.len() > 1) {
+                        keys.push(("←→", "View"));
                     }
-                    keys.push(("←", "Back"));
+                    if panel.in_body_count() > 5 {
+                        keys.push(("PgUp/PgDn", "5 rows"));
+                    }
+                    keys.push(("Tab", "Top bar"));
                 }
                 Focus::Tabs => {
                     if tabbed {
                         keys.push(("←→", "Section"));
                     }
                     keys.push(("↑↓", if panel.has_controls_below_tabs() { "Down" } else { "Scroll" }));
+                    if panel.has_controls_below_tabs() {
+                        keys.push(("Tab", "List"));
+                    }
                 }
                 Focus::Views => {
                     keys.push(("←→", "View"));
@@ -1200,6 +1336,9 @@ impl Dialog {
                     keys.push(("↑↓", "Move"));
                 }
             }
+            if panel.focus != Focus::Options && tabbed {
+                keys.push((SECTION_KEYS[panel.tabs.len().min(9) - 1], "Section"));
+            }
             if panel.focus != Focus::Options {
                 keys.push(("y", "Copy"));
             }
@@ -1212,11 +1351,10 @@ impl Dialog {
                 }
                 keys.push(("Esc", "Close"));
             }
-            if panel.notice.is_empty() {
-                lines.push(hints(&keys));
-            } else {
+            if !panel.notice.is_empty() {
                 lines.push(Line::styled(format!(" {}", panel.notice), Style::default().fg(Color::Green)));
             }
+            lines.push(hints(&fit_hints(keys, width)));
             let drawn = render_page(frame, area, lines, self.selection);
             if show_logo {
                 // A different colour each time it is opened: the mascot has no job but to be looked at.
@@ -1228,6 +1366,9 @@ impl Dialog {
         } else {
             None
         };
+        if let (Some(top), Some(panel)) = (follow, self.panel.as_mut()) {
+            panel.scroll = top;
+        }
         if let Some(drawn) = page {
             self.drawn = drawn;
             return;
@@ -1440,6 +1581,10 @@ impl Dialog {
     fn panel_key(&mut self, key: event::KeyEvent, ctrl: bool) -> Action {
         let Some(panel) = &mut self.panel else { return Action::Stay };
         panel.notice.clear();
+        // A deletion that was asked about is kept only by the same key pressed again.
+        if !matches!(key.code, KeyCode::Char('k') | KeyCode::Char('d')) {
+            panel.confirm = None;
+        }
         let settings = panel.in_body_count();
         let subs = panel.tabs.get(panel.tab).map(|t| t.views.len()).unwrap_or(1);
         let go_to_tab = |panel: &mut Panel, want: usize| {
@@ -1466,8 +1611,32 @@ impl Dialog {
             KeyCode::Char('k') | KeyCode::Char('d') if panel.focus == Focus::Views || panel.focus == Focus::Body => {
                 // The one under the cursor, when the page is a list of them.
                 if panel.focus == Focus::Body && !panel.entries().is_empty() {
+                    let (enter, kill) = panel.picked().map(|id| entry_keys(&id, panel.picked_label())).unwrap_or((None, None));
+                    if panel.read_only || kill.is_none() {
+                        panel.notice = match enter {
+                            Some(said) if !panel.read_only => format!("k does nothing here; Enter: {}.", said.to_lowercase()),
+                            _ => "Nothing here to stop.".into(),
+                        };
+                        return Action::Stay;
+                    }
                     return match panel.picked() {
-                        Some(id) => Action::Kill(id),
+                        // Deleting a work folder cannot be undone, so it is asked once and done on the second press.
+                        Some(id) if ["work:", "package:", "memory:", "memory-all:"].iter().any(|p| id.starts_with(p)) && panel.confirm.as_deref() != Some(id.as_str()) => {
+                            let what = id.split_once(':').map(|(_, w)| w).unwrap_or_default();
+                            panel.notice = if id.starts_with("memory-all:") {
+                                "k again forgets everything, in the apps too; any other key keeps it.".into()
+                            } else if id.starts_with("memory:") {
+                                "k again forgets it, in the apps too; any other key keeps it.".into()
+                            } else {
+                                format!("k again {} {what}; any other key keeps it.", if id.starts_with("package:") { "uninstalls" } else { "deletes" })
+                            };
+                            panel.confirm = Some(id);
+                            Action::Stay
+                        }
+                        Some(id) => {
+                            panel.confirm = None;
+                            Action::Kill(id)
+                        }
                         None => Action::Stay,
                     };
                 }
@@ -1493,18 +1662,17 @@ impl Dialog {
                 return Action::Open(what);
             }
             KeyCode::Char('q') if panel.focus != Focus::Options => return Action::Close,
-            KeyCode::Tab => {
-                go_to_tab(panel, panel.tab + 1);
+            // Tab goes between the bar at the top and the list, from wherever you are: no walking up row by row.
+            KeyCode::Tab | KeyCode::BackTab if panel.focus != Focus::Options => {
+                panel.focus = if panel.focus == Focus::Tabs { panel.deepest() } else { Focus::Tabs };
                 return Action::Stay;
             }
-            KeyCode::BackTab => {
-                go_to_tab(panel, panel.tab + panel.tabs.len().saturating_sub(1));
-                return Action::Stay;
-            }
+            // A section by its number, straight into its list.
             KeyCode::Char(c @ '1'..='9') if panel.focus != Focus::Options => {
                 let want = c as usize - '1' as usize;
                 if want < panel.tabs.len() {
                     go_to_tab(panel, want);
+                    panel.focus = panel.deepest();
                 }
                 return Action::Stay;
             }
@@ -1564,16 +1732,31 @@ impl Dialog {
                 KeyCode::Esc => return Action::Close,
                 KeyCode::Up if panel.selected == 0 => panel.focus = panel.step_level(-1),
                 KeyCode::Up => panel.selected -= 1,
-                KeyCode::Down if panel.selected + 1 < settings => panel.selected += 1,
-                // Past the last setting there is nothing more to choose, so the page moves instead.
-                KeyCode::Down => panel.scroll += 1,
-                KeyCode::PageUp => panel.scroll = panel.scroll.saturating_sub(10),
-                KeyCode::PageDown => panel.scroll += 10,
+                // The cursor only ever rests on something to operate, so past the last one it stays where it is. Being
+                // on the last one already shows what follows it (see `body_and_cursor`).
+                KeyCode::Down => panel.selected = (panel.selected + 1).min(settings.saturating_sub(1)),
+                KeyCode::PageUp => panel.selected = panel.selected.saturating_sub(5),
+                KeyCode::PageDown => panel.selected = (panel.selected + 5).min(settings.saturating_sub(1)),
+                KeyCode::Home => panel.selected = 0,
+                KeyCode::End => panel.selected = settings.saturating_sub(1),
+                // A list with views (Work's This session / This project / All projects): the arrows across pick the view
+                // from where you are, as they do on its row — the list has no other use for them.
+                KeyCode::Left | KeyCode::Right if subs > 1 && !panel.entries().is_empty() && panel.settings().is_empty() => {
+                    panel.sub = if key.code == KeyCode::Right { (panel.sub + 1) % subs } else { (panel.sub + subs - 1) % subs };
+                    panel.selected = 0;
+                    panel.scroll = 0;
+                    if panel.entries().is_empty() {
+                        // Nothing to stand on in that view: the cursor goes to the views row, still in reach.
+                        panel.focus = Focus::Views;
+                    }
+                }
                 KeyCode::Left => panel.focus = panel.step_level(-1),
                 // Enter on an entry means "take me to this one", which is what the page was opened for.
                 KeyCode::Enter if !panel.entries().is_empty() => {
-                    if let Some(id) = panel.picked() {
-                        return Action::Open(id);
+                    if let Some(id) = panel.picked().filter(|_| !panel.read_only) {
+                        if entry_keys(&id, panel.picked_label()).0.is_some() {
+                            return Action::Open(id);
+                        }
                     }
                 }
                 KeyCode::Right | KeyCode::Enter => {
@@ -1750,6 +1933,25 @@ impl Dialog {
 }
 
 /// `Key Label · Key Label`: the key in bold, its action dim.
+/// The footer's keys, fewest first to go when the line is too narrow: a footer cut at the edge lost exactly the hint for
+/// the key you needed (Work's `[ ]` view switch at 80 columns).
+fn fit_hints<'a>(mut keys: Vec<(&'a str, &'a str)>, width: usize) -> Vec<(&'a str, &'a str)> {
+    let wide = |keys: &[(&str, &str)]| -> usize { 1 + keys.iter().map(|(k, l)| k.chars().count() + 1 + l.chars().count() + 5).sum::<usize>() };
+    for least in ["Copy", "5 rows", "Section", "Dates", "View", "Top bar", "List", "Scroll", "Down", "Move", "Back"] {
+        if wide(&keys) <= width {
+            break;
+        }
+        // `[ ]` is the second way to switch views; ←→ stays when it is there.
+        if least == "View" && !keys.iter().any(|(k, l)| *k == "←→" && *l == "View") {
+            continue;
+        }
+        if let Some(i) = keys.iter().position(|(k, l)| *l == least && !(least == "View" && *k == "←→")) {
+            keys.remove(i);
+        }
+    }
+    keys
+}
+
 fn hints(items: &[(&str, &str)]) -> ratatui::text::Line<'static> {
     use ratatui::style::{Color, Modifier, Style};
     use ratatui::text::{Line, Span};
@@ -1888,17 +2090,28 @@ mod tests {
     }
 
     #[test]
-    fn tab_and_the_arrows_move_between_pages_and_wrap() {
+    fn the_arrows_move_between_pages_and_wrap_and_numbers_and_tab_jump() {
         let mut d = Dialog::panel(demo_panel());
-        d.key(plain(KeyCode::Tab));
+        d.key(plain(KeyCode::Right));
         assert_eq!(d.panel.as_ref().unwrap().tab, 1);
-        d.key(plain(KeyCode::Tab));
-        d.key(plain(KeyCode::Tab));
+        d.key(plain(KeyCode::Right));
+        d.key(plain(KeyCode::Right));
         assert_eq!(d.panel.as_ref().unwrap().tab, 0, "past the last tab comes the first");
         d.key(plain(KeyCode::Left));
         assert_eq!(d.panel.as_ref().unwrap().tab, 2, "and back again the other way");
+        // A number goes to that page and straight into what it has to operate.
+        d.key(plain(KeyCode::Char('2')));
+        let panel = d.panel.as_ref().unwrap();
+        assert_eq!((panel.tab, panel.focus), (1, Focus::Body));
+        // Tab goes to the bar at the top from anywhere, and back down again.
+        d.key(plain(KeyCode::Down));
+        d.key(plain(KeyCode::Tab));
+        assert_eq!(d.panel.as_ref().unwrap().focus, Focus::Tabs);
+        d.key(plain(KeyCode::Tab));
+        assert_eq!(d.panel.as_ref().unwrap().focus, Focus::Body);
+        // A page with nothing to operate is entered at its bar.
         d.key(plain(KeyCode::Char('1')));
-        assert_eq!(d.panel.as_ref().unwrap().tab, 0);
+        assert_eq!(d.panel.as_ref().unwrap().focus, Focus::Tabs);
     }
 
     /// Down steps into the page, up at the top steps back out, right opens a row and left backs out of it:
@@ -1978,12 +2191,12 @@ mod tests {
         assert!(d.panel.as_ref().unwrap().has_controls_below_tabs());
         d.key(plain(KeyCode::Down));
         assert_eq!(d.panel.as_ref().unwrap().focus, Focus::Body);
-        // Past the last setting it scrolls rather than wrapping or sticking.
+        // Past the last setting the cursor stays on it: it never wraps, and never rests on a line it cannot change.
         d.key(plain(KeyCode::Down));
         d.key(plain(KeyCode::Down));
         let panel = d.panel.as_ref().unwrap();
         assert_eq!(panel.selected, 1, "two settings, so it stops at the second");
-        assert_eq!(panel.scroll, 1);
+        assert_eq!(panel.focus, Focus::Body);
     }
 
     #[test]
@@ -2009,6 +2222,63 @@ mod tests {
         assert!(!d.panel.as_ref().unwrap().periodic());
         d.key(plain(KeyCode::Char('r')));
         assert!(d.panel.as_ref().unwrap().text().contains("Models"));
+    }
+
+    /// Each list says what its keys do on the row you are on: a plugin that is on says Enter turns it off, a built-in one
+    /// offers nothing, and a notice is a line of its own, never in place of the keys.
+    #[test]
+    fn the_footer_says_what_enter_and_k_do_on_this_row() {
+        let rows = vec![
+            Row::Entry { id: "plugin:web".into(), label: "web  searches  ·  on".into(), detail: vec![] },
+            Row::Entry { id: "plugin:voice".into(), label: "voice  speaks  ·  off".into(), detail: vec![] },
+            Row::Entry { id: "fixed:openai".into(), label: "openai  the model  ·  always on".into(), detail: vec![] },
+        ];
+        let mut panel = Panel::tabbed("Plugins", vec![Tab::new("Plugins", vec![(String::new(), rows)]), Tab::new("Hooks", vec![])]);
+        panel.notice = "Changes here apply to new chats.".into();
+        let mut d = Dialog::panel(panel);
+        let footer = |d: &mut Dialog| -> String {
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 20)).unwrap();
+            terminal.draw(|f| d.draw(f)).unwrap();
+            let b = terminal.backend().buffer().clone();
+            (18..20).map(|y| (0..120).map(|x| b[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n")
+        };
+        let first = footer(&mut d);
+        assert!(first.contains("Changes here apply") && first.contains("Esc Close"), "the notice and the keys:\n{first}");
+        d.key(plain(KeyCode::Down));
+        let on = footer(&mut d);
+        assert!(on.contains("Enter Turn off") && !on.contains("Go to") && !on.contains("k Stop"), "{on}");
+        d.key(plain(KeyCode::Down));
+        assert!(footer(&mut d).contains("Enter Turn on"));
+        d.key(plain(KeyCode::Down));
+        let fixed = footer(&mut d);
+        assert!(!fixed.contains("Enter") && !fixed.contains("k "), "a built-in one offers neither:\n{fixed}");
+        assert!(matches!(d.key(plain(KeyCode::Enter)), Action::Stay), "and Enter on it does nothing");
+    }
+
+    /// A word longer than the line is cut, so nothing runs off the edge or under the mascot.
+    #[test]
+    fn a_long_path_is_wrapped_too() {
+        let lines = wrap("in /private/tmp/claude-501/s/181871684098/scratchpad/live-team-view/home/work/team/x", 20);
+        assert!(lines.iter().all(|l| l.chars().count() <= 20), "{lines:?}");
+        assert_eq!(lines.concat().replace(' ', ""), "in/private/tmp/claude-501/s/181871684098/scratchpad/live-team-view/home/work/team/x");
+    }
+
+    /// In a list whose tab has views (Work: This session / This project / All projects), ← and → pick the view from the list
+    /// itself; a view with nothing in it leaves the cursor on the views row, still in reach.
+    #[test]
+    fn the_arrows_across_a_list_switch_its_view() {
+        let entry = |id: &str| Row::Entry { id: id.into(), label: id.into(), detail: vec![] };
+        let view = |name: &str, rows: Vec<Row>| View { name: name.into(), periods: vec![vec![(String::new(), rows)]], opens: None, kills: None };
+        let tab = Tab { name: "Work".into(), views: vec![view("This session", vec![entry("work:a")]), view("All", vec![entry("work:a"), entry("work:b")]), view("Empty", vec![Row::Note("nothing".into())])] };
+        let mut d = Dialog::panel(Panel::tabbed("Jobs", vec![Tab::new("All", vec![]), tab]));
+        d.key(plain(KeyCode::Char('2')));
+        assert_eq!((d.panel.as_ref().unwrap().sub, d.panel.as_ref().unwrap().focus), (0, Focus::Body));
+        d.key(plain(KeyCode::Right));
+        assert_eq!((d.panel.as_ref().unwrap().sub, d.panel.as_ref().unwrap().focus), (1, Focus::Body), "the next view, still in the list");
+        d.key(plain(KeyCode::Right));
+        assert_eq!((d.panel.as_ref().unwrap().sub, d.panel.as_ref().unwrap().focus), (2, Focus::Views), "nothing to stand on: the views row");
+        d.key(plain(KeyCode::Left));
+        assert_eq!(d.panel.as_ref().unwrap().sub, 1, "and back from there");
     }
 
     #[test]
@@ -2177,6 +2447,30 @@ mod tests {
     fn an_empty_calendar_and_chart_say_so_rather_than_panicking() {
         assert!(text_of(&heatmap_lines(&Default::default(), 80)).contains("Nothing recorded"));
         assert!(text_of(&series_lines("t", &[("m".into(), vec![0, 0])], &[], 80)).contains("Nothing recorded"));
+    }
+
+    /// Deleting work cannot be undone: the first k asks, the second deletes, and any other key in between keeps it.
+    #[test]
+    fn a_work_folder_is_deleted_only_on_the_second_k() {
+        let entry = |id: &str| Row::Entry { id: id.into(), label: id.into(), detail: Vec::new() };
+        let page = || {
+            let mut p = Panel::simple("Jobs", vec![(String::new(), vec![entry("work:/w/team/1"), entry("job:3")])]);
+            p.focus = Focus::Body;
+            p
+        };
+        let mut d = Dialog::panel(page());
+        assert!(matches!(d.key(KeyCode::Char('k').into()), Action::Stay));
+        assert!(d.panel.as_ref().unwrap().notice.contains("k again deletes /w/team/1"));
+        assert!(matches!(d.key(KeyCode::Char('k').into()), Action::Kill(id) if id == "work:/w/team/1"));
+        let mut d = Dialog::panel(page());
+        d.key(KeyCode::Char('k').into());
+        d.key(KeyCode::Down.into());
+        d.key(KeyCode::Up.into());
+        assert!(matches!(d.key(KeyCode::Char('k').into()), Action::Stay), "moving away and back asks again");
+        // A job is stopped on the first press, as before.
+        let mut d = Dialog::panel(page());
+        d.key(KeyCode::Down.into());
+        assert!(matches!(d.key(KeyCode::Char('k').into()), Action::Kill(id) if id == "job:3"));
     }
 
     #[test]

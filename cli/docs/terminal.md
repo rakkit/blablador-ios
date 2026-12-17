@@ -6,7 +6,7 @@
 
 | Option | Effect |
 |---|---|
-| `-m, --model ID` | model (default `deepseek-v4.1-flash-at-hzdr`; `/model` in a chat lists the provider's models; `/model ID [effort]` switches, saves a new default and says its context size, worked out as Hermes does: `src/context.rs`) |
+| `-m, --model ID` | model (default `deepseek-v4.1-flash-at-hzdr`; `/model` in a chat opens a picker of the provider's models (`/model WORDS` narrows it); picking one switches, saves a new default and says its context size, worked out as Hermes does: `src/context.rs`) |
 | `-e, --effort LEVEL` | thinking: off, low, medium, high, max |
 | `-s, --system TEXT` | extra instructions |
 | `-t, --thinking` | show the thinking in one-shot mode (a chat always shows it, dimmed) |
@@ -50,38 +50,47 @@ The [command map](../../docs/commands.md) shows which spellings work in graphica
 
 | To… | Use |
 | --- | --- |
-| Start fresh or return to a conversation | `/new`, `/sessions`, `/resume` (a picker, or `/resume ID`) |
+| Start fresh or return to a conversation | `/new`, `/resume` (a picker, or `/resume ID`); `bla sessions` prints the list for scripts |
 | Name the session | `/rename NAME`, or `/rename --reset` for the automatic title |
-| See where the session stands | `/status` (session ID, agent ID, model, context and permissions), `/context` (how full the window is) |
+| See where the session stands | `/status` (session ID, agent ID, model, context and permissions, and on Blablador's own endpoint the account's group, such as internal or external, which sets each model's requests a minute), `/context` (how full the window is) |
 | See or change settings | `/config` — each setting and which file it came from; `/autocompact` opens the window size directly |
 | See what has been spent | `/usage` (this session, and the rate limits bla has run into), `/stats` (a calendar of active days, and tokens a day by model) |
-| Inspect or change the model | `/models`, `/model ID`, `/effort` (a list of levels) or `/effort high` |
+| Inspect or change the model | `/model` (a picker; `/model WORDS` narrows it), `/effort` (a list of levels) or `/effort high` |
 | Change credentials without quitting | `/login` |
-| Attach a file or run a command yourself | `@path` or `!command`, whose output goes to the model |
-| View or change approval settings | `/mode` or `/mode careful`. See [permissions](configuration.md#permissions). |
-| Inspect the agent | `/tools`, `/plugins`, `/skills`, `/memory` |
+| Attach a file or run a command yourself | `@path` (typing `@` lists matching files; Enter or Tab picks one) or `!command`, whose output goes to the model |
+| View or change approval settings | Shift+Tab cycles the mode, shown under the input box; `/yolo` asks nothing. See [permissions](configuration.md#permissions). |
+| Inspect the agent | `/tools`, `/plugins` (packages, plugins, skills and recipes, agent types, MCP servers, hooks; `/skills`, `/agents` and `/mcp` open their tab), `/memory` |
+| Install and remove | `/plugins install SOURCE` (a GitHub owner/repo, a git URL or a folder; shown and asked first), `/plugins uninstall NAME`, `/plugins update NAME` (its new commits and what they add are shown and asked first) |
 | Start a task and check its plan | `/goal TEXT`, `/plan`, `/goal clear` |
+| Put a team or a recipe on a task | `/skills` lists skills and recipes; `/NAME TASK` runs one, `/a /b TASK` several; add `/swarm` to ask for a team (`/swarm TASK`, `/review /swarm TASK`); `/jobs` shows a team and `k` stops it; `/agents` lists the agent types. See [teams](plugins.md#teams) and [recipes](plugins.md#recipes) |
 | Ask the Clef decision model | `/decide`, then follow the prompts. Press Enter on an empty line to finish. |
 | Restore files changed by the last turn | `/undo` for checkpointed edits |
 | Summarize older messages | `/compact` |
 | Ask something on the side | `/btw QUESTION` — answered from the conversation, and kept out of it, so it costs nothing later |
 | Report a problem or suggest something | `/feedback` opens a GitHub issue with your version and platform filled in |
-| Stop the answer or quit | Esc or Ctrl-C to stop, Ctrl-C twice or Ctrl-D to quit |
+| Stop the answer or quit | Esc or Ctrl-C to stop, Ctrl-C twice, Ctrl-D or `/exit` to quit. Quitting during a turn stops the turn first, then asks about anything still running |
 
 `/status`, `/config`, `/usage`, `/stats` and `/autocompact` are the same window opened at a different place,
-and the arrows drive it like a menu. They always act on whatever has focus, so nothing means two things:
+and the arrows drive it like a menu; `/jobs`, `/plugins` and `/memory` work the same way. The arrows only ever
+stop on something they can operate, never on a line of text, and they always act on whatever has focus, so nothing
+means two things:
 
 | Where you are | ← → | ↑ ↓ | Enter |
 | --- | --- | --- | --- |
 | The tab bar | previous, next page | ↓ goes down a row | goes down a row |
 | Overview / Models | pick one | up or down a row | down a row |
 | The date range | pick a period | up or down a row | down a row |
-| A row of the page | ← back up, → open a setting | move between rows, or scroll | open a setting |
+| A row of the page | ← back up, → open a setting | move between rows (it stays on the last), or scroll | what the footer says for that row: open a setting, turn it on or off, go to it |
 | A setting's choices | adjust the value | the same | apply and save |
 
-Each row of controls is its own step, so ↓ walks down through them and ↑ walks back. `Tab` and `1`–`4` jump
-straight to a page, `[`/`]` and `r` are shortcuts for those two rows, `/autocompact` opens the window scale on its own, `Ctrl+S` copies the page to the
-clipboard, and `Esc` steps out of a setting without saving, or closes the window.
+Each row of controls is its own step, so ↓ walks down through them and ↑ walks back. `1`–`9` go straight into
+that page's list, `Tab` jumps between the tab bar and the list, `PgUp`/`PgDn` move five rows, `[`/`]` and `r`
+are shortcuts for the view and date rows, `/autocompact` opens the window scale on its own, `y` or `Ctrl+S` copies
+the page to the clipboard, and `Esc` steps out of a setting without saving, or closes the window. The footer says
+what Enter and `k` do on the row you are on; a key that does nothing there is not offered.
+
+/config has two views: Change here, the settings it can change, and Set elsewhere, everything else that is
+set (the model, endpoint, rules, plugins, environment and the files settings come from).
 
 `/context` prints its page instead of opening a window, so it can be used in a script without anything
 waiting for a key.
@@ -98,9 +107,12 @@ your terminal multiplexer has taken Ctrl-B, or click the hint on the line. Askin
 background to begin with does the same thing without the wait.
 
 `/jobs` lists everything running or finished — commands, agents and timers — with ↑↓ to move, `k` to stop the one
-under the cursor and Enter to open an agent's conversation. Quitting with something still running asks whether to
-stop it or leave it; left running, it carries on after bla closes, its output is kept, and the next session here
-says what it found. For agents, teams and what else can run asynchronously see [agents](plugins.md#agents).
+under the cursor and Enter to open an agent's conversation. Quitting stops every agent and team this conversation
+started: exit means exit. Only shell commands still running (a dev server, a long build) are asked about; left
+running, a command carries on after bla closes, its output is kept, and the next session here says what it found. `/exit`, Ctrl-D and a second
+Ctrl-C all quit the same way, even during a turn: the turn is stopped, and if it has not stopped within 10
+seconds its jobs, agents and teams are stopped and bla exits. A terminal that goes away stops them too, since
+nobody is left to answer. For agents, teams and what else can run asynchronously see [agents](plugins.md#agents).
 
 ## Voice
 

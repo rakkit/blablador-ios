@@ -18,20 +18,29 @@ fn fake_server(replies: Vec<Vec<Value>>) -> (String, Arc<Mutex<Vec<Value>>>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = seen.clone();
     std::thread::spawn(move || {
-        for (stream, chunks) in listener.incoming().zip(replies) {
+        let mut replies = replies.into_iter();
+        for stream in listener.incoming() {
             let mut stream = stream.unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut length = 0;
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
             loop {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
                 if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
                     length = v.trim().parse().unwrap();
                 }
-                if line == "\r\n" {
+                if line == "\r\n" || line.is_empty() {
                     break;
                 }
             }
+            // The model list (the prompt asks what is behind a name): an empty one, which spends no scripted reply.
+            if first.starts_with("GET") {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}");
+                continue;
+            }
+            let Some(chunks) = replies.next() else { break };
             let mut body = vec![0; length];
             reader.read_exact(&mut body).unwrap();
             log.lock().unwrap().push(serde_json::from_slice(&body).unwrap());
@@ -121,9 +130,9 @@ fn runs_tools_until_the_answer() {
     let messages = requests[2]["messages"].as_array().unwrap();
     assert_eq!(messages.iter().map(|m| m["role"].as_str().unwrap()).collect::<Vec<_>>(), ["system", "user", "assistant", "tool", "assistant", "tool"]);
     assert!(messages[5]["content"].as_str().unwrap().contains("1\thi"));
-    // read, write, edit, bash, bash_output, bash_kill, glob, grep: reading and stopping what bash leaves
-    // running belong beside bash, so core-tools hands out all eight.
-    assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 8);
+    // read, write, edit, bash, bash_output, bash_kill, job_status, glob, grep: reading and stopping what bash leaves
+    // running belong beside bash, so core-tools hands out all nine.
+    assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 9);
     // Everything is in the session log.
     let back = Session::open(&agent.session.id).unwrap();
     assert_eq!(back.messages.len(), 6);
@@ -685,21 +694,298 @@ fn resume_flags_keep_the_question_separate() {
     assert!(parse(&["--all"]).is_err());
 }
 
-/// Blablador's own model names contain spaces ("01 - GPT-OSS-120b - an open model …"), so the trailing
-/// word of `/model ID [EFFORT]` is only an effort when it really is one. Reading it positionally meant
-/// picking such a model complained "Effort is one of …" and then saved "01" as the whole id.
+/// One way to choose a model: the picker. What is typed after /model narrows it, and what it sends back is the exact
+/// name — Blablador's names are long and have spaces ("01 - GPT-OSS-120b - an open model …"), so nobody is asked to type
+/// one, and nothing after a name is mistaken for an effort.
 #[test]
-fn a_model_name_with_spaces_is_not_mistaken_for_an_effort() {
-    use super::model_and_effort;
+fn model_opens_the_picker_narrowed_to_what_was_typed() {
     let long = "01 - GPT-OSS-120b - an open model released by OpenAI in August 2025";
-    assert_eq!(model_and_effort(long), (long, None));
-    assert_eq!(model_and_effort("alias-fast"), ("alias-fast", None));
-    // A real effort after a name, long or short, is still picked up.
-    assert_eq!(model_and_effort("alias-fast high"), ("alias-fast", Some("high")));
-    assert_eq!(model_and_effort("01 - GPT-OSS-120b low"), ("01 - GPT-OSS-120b", Some("low")));
-    // A word that merely looks like one belongs to the name.
-    assert_eq!(model_and_effort("alias-fast higher"), ("alias-fast higher", None));
-    // An effort on its own is a model called that, not an effort with no model.
-    assert_eq!(model_and_effort("high"), ("high", None));
-    assert_eq!(model_and_effort("  alias-fast  max  "), ("alias-fast", Some("max")));
+    let choices = vec![
+        ("alias-fast".to_string(), "alias-fast".to_string(), String::new(), true),
+        (long.to_string(), long.to_string(), String::new(), false),
+        ("Qwen3 Coder high".to_string(), "Qwen3 Coder high".to_string(), String::new(), false),
+    ];
+    let picker = crate::tui::Picker::new("Model", "model", choices.clone()).filtered("gpt-oss");
+    assert_eq!(picker.first_choice().as_deref(), Some(format!("/model {long}").as_str()), "narrowed, and the whole name comes back");
+    let picker = crate::tui::Picker::new("Model", "model", choices).filtered("coder high");
+    assert_eq!(picker.first_choice().as_deref(), Some("/model Qwen3 Coder high"), "a name ending in an effort word is a name");
+}
+
+/// The agent limits are settings a person changes, so they are on /config, and /status says how many agents are
+/// running against them.
+#[test]
+fn config_and_status_show_the_agent_limits() {
+    let dir = std::env::temp_dir().join(format!("bla-limits-{}", crate::util::random_hex(6)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let agent = agent("http://127.0.0.1:9", &dir, permissions::Mode::Default);
+    let mut settings = crate::config::Settings { max_agents: 6, max_agent_depth: 2, ..Default::default() };
+    settings.permissions.allow = vec!["bash(git status)".into(), "bash(cargo test*)".into()];
+    settings.permissions.deny = vec!["bash(rm -rf *)".into()];
+    settings.plugins.disabled = vec!["web".into()];
+    settings.hooks = json!({"PreToolUse": [{"matcher": "bash", "hooks": [{"type": "command", "command": "guard.sh"}]}]});
+    // Both views of the Config tab: what is changed there, and what is set elsewhere.
+    let mut elsewhere = crate::panel::build(&agent, &settings, 0, "default").at("config");
+    elsewhere.sub = 1;
+    let config = format!("{}\n{}", crate::panel::build(&agent, &settings, 0, "default").at("config").text(), elsewhere.text());
+    if std::env::var_os("BLA_SHOW_PAGE").is_some() {
+        println!("{config}");
+    }
+    assert!(config.contains("Agents at once") && config.contains("Agent depth"), "{config}");
+    // Every setting is on the page, not only the ones with a control.
+    for shown in ["What auto means", "Lines before folding", "bash(cargo test*)", "bash(rm -rf *)", "web", "PreToolUse (1)", "BLA_NO_UPDATE_CHECK", "This project"] {
+        assert!(config.contains(shown), "{shown} missing:\n{config}");
+    }
+    // Paths are not offered on a page that writes the settings file they would move.
+    assert!(!config.contains("BLA_HOME") && !config.contains("BLA_PROOF_HOME"), "{config}");
+    let status = crate::panel::build(&agent, &settings, 0, "default").at("status").text();
+    assert!(status.contains("at most 6 at once, 2 deep"), "{status}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The cursor on /config is always where you can see it, and every value starts in one column. With the full list of
+/// settings the page is taller than a terminal: the highlight used to stay on the last setting while Down scrolled it
+/// away, and readings and settings put their values in two different columns.
+#[test]
+fn the_config_cursor_never_leaves_the_screen() {
+    use ratatui::crossterm::event::KeyCode;
+    let dir = std::env::temp_dir().join(format!("bla-focus-{}", crate::util::random_hex(6)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let agent = agent("http://127.0.0.1:9", &dir, permissions::Mode::Default);
+    let settings = crate::config::Settings::default();
+    let mut d = crate::picker::Dialog::panel(crate::panel::build(&agent, &settings, 0, "default").at("config"));
+    let (w, h) = (100u16, 24u16);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+    let mut screen = |d: &mut crate::picker::Dialog| -> Vec<String> {
+        terminal.draw(|f| d.draw(f)).unwrap();
+        let b = terminal.backend().buffer().clone();
+        (0..h).map(|y| (0..w).map(|x| b[(x, y)].symbol().to_string()).collect::<String>().trim_end().to_string()).collect()
+    };
+    // Down: the bar of views (Change here, Set elsewhere), then the first setting.
+    d.key(KeyCode::Down.into());
+    d.key(KeyCode::Down.into());
+    let mut seen = Vec::new();
+    // Eighteen settings, `teamBudget` the latest.
+    for _ in 0..18 {
+        let lines = screen(&mut d);
+        let at = lines.iter().position(|l| l.contains('❯'));
+        assert!(at.is_some(), "the highlighted setting is on screen:\n{}", lines.join("\n"));
+        seen.push(lines[at.unwrap()].clone());
+        d.key(KeyCode::Down.into());
+    }
+    assert!(seen.last().unwrap().contains("Plain http elsewhere"), "it reached the last setting, scrolling with it: {seen:?}");
+    // Past the last setting the cursor stays on it: it never rests on a line it cannot change, and never vanishes.
+    d.key(KeyCode::Down.into());
+    d.key(KeyCode::PageDown.into());
+    let lines = screen(&mut d);
+    assert!(lines.iter().any(|l| l.contains("❯ Plain http elsewhere")), "{}", lines.join("\n"));
+    assert!(!lines.iter().any(|l| l.contains("Endpoint")), "the readings are a view of their own:\n{}", lines.join("\n"));
+    // Tab goes straight back to the bar at the top.
+    d.key(KeyCode::Tab.into());
+    let lines = screen(&mut d);
+    assert!(!lines.iter().any(|l| l.contains('❯')), "{}", lines.join("\n"));
+    // The readings: their own view, one value column, nothing highlighted.
+    let mut d2 = crate::picker::Dialog::panel(crate::panel::build(&agent, &settings, 0, "default").at("config"));
+    d2.key(KeyCode::Down.into());
+    d2.key(KeyCode::Right.into());
+    let top = screen(&mut d2);
+    let col = |needle: &str, value: &str| top.iter().find(|l| l.contains(needle)).and_then(|l| l.find(value));
+    assert_eq!(col("Endpoint", "https"), col("  Model ", "m ·"), "one value column:\n{}", top.join("\n"));
+    assert!(!top.iter().any(|l| l.contains('❯')), "{}", top.join("\n"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `teamModels`: a list in settings.json, empty unless set, and a row in /config that reads auto or the list.
+#[test]
+fn team_models_is_a_setting_with_a_row_in_config() {
+    let dir = std::env::temp_dir().join(format!("bla-team-models-{}", crate::util::random_hex(6)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let agent = agent("http://127.0.0.1:9", &dir, permissions::Mode::Default);
+    assert!(crate::config::Settings::default().team_models.is_empty(), "auto unless set");
+    let settings: crate::config::Settings = serde_json::from_value(json!({"teamModels": ["alias-kimi-k31-pro", "alias-code"]})).unwrap();
+    assert_eq!(settings.team_models, ["alias-kimi-k31-pro", "alias-code"]);
+    let shown = crate::panel::build(&agent, &settings, 0, "default").at("config").text();
+    assert!(shown.lines().any(|l| l.contains("Team models") && l.contains("alias-kimi-k31-pro, alias-code")), "{shown}");
+    let shown = crate::panel::build(&agent, &crate::config::Settings::default(), 0, "default").at("config").text();
+    assert!(shown.lines().any(|l| l.contains("Team models") && l.trim_end().ends_with("auto")), "{shown}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One dropped connection used to end the turn, however far it had got: a 31-step review was lost to "the
+/// connection broke: Peer disconnected". A request lost on the way is now sent again.
+#[test]
+fn a_dropped_connection_is_tried_again_not_the_end_of_the_turn() {
+    let dir = temp();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/v1", listener.local_addr().unwrap());
+    let served = Arc::new(Mutex::new(0usize));
+    let count = served.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let n = {
+                let mut c = count.lock().unwrap();
+                *c += 1;
+                *c
+            };
+            if n == 1 {
+                // Half an answer, then the line goes dead: no [DONE], no closing chunk.
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
+                let piece = format!("data: {}\n\n", text("Half"));
+                let _ = stream.write_all(format!("{:x}\r\n{piece}\r\n", piece.len()).as_bytes());
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                continue;
+            }
+            let out = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {}\n\ndata: [DONE]\n\n", text("Whole answer."));
+            stream.write_all(out.as_bytes()).unwrap();
+        }
+    });
+    let mut agent = agent(&address, &dir, permissions::Mode::Default);
+    let mut ui = Recorder::default();
+    agent.turn("hello", &mut ui).expect("the turn survives a dropped connection");
+    assert_eq!(*served.lock().unwrap(), 2, "sent once more after the drop");
+    assert!(ui.text.ends_with("Whole answer."), "{}", ui.text);
+    assert_eq!(agent.session.messages.last().map(|m| m.content.as_str()), Some("Whole answer."), "only the whole answer is kept");
+}
+
+
+/// /plugins: every tab is there, the permission checks cannot be turned off, and turning an item off is written to
+/// the user's settings and read back as off.
+#[test]
+fn the_plugins_window_and_turning_things_off() {
+    let dir = std::env::temp_dir().join(format!("bla-plugins-page-{}", crate::util::random_hex(6)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let agent = agent("http://127.0.0.1:9", &dir, permissions::Mode::Default);
+    let settings = crate::config::Settings::default();
+    let page = crate::panel::plugins_page(&agent, &settings);
+    let text = page.text();
+    let names: Vec<&str> = page.tabs.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["Packages", "Plugins", "Skills and recipes", "Agent types", "MCP servers", "Hooks"]);
+    let plugins = crate::panel::plugins_page(&agent, &settings).at("Plugins").text();
+    assert!(plugins.contains("permissions") && plugins.contains("always on"), "{plugins}");
+    let skills = crate::panel::plugins_page(&agent, &settings).at("Skills and recipes").text();
+    assert!(skills.contains("review") && skills.contains("recipe") && skills.contains("built in"), "{skills}");
+    assert!(text.contains("Changes here apply to new chats") || page.notice.contains("new chats"));
+    let name = format!("t-{}", crate::util::random_hex(4));
+    assert!(crate::config::Settings::toggle_off("skills.disabled", &name).unwrap(), "now off");
+    let read: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(crate::config::user_settings_path()).unwrap()).unwrap();
+    assert!(read["skills"]["disabled"].as_array().unwrap().iter().any(|v| v == name.as_str()));
+    assert!(!crate::config::Settings::toggle_off("skills.disabled", &name).unwrap(), "and on again");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// /memory is a window over the shared store: one entry each, and a last one that forgets everything. Built here on a
+/// throwaway file store, never the user's own memory.
+#[test]
+fn the_memory_window_lists_what_is_remembered() {
+    let dir = std::env::temp_dir().join(format!("bla-memory-page-{}", crate::util::random_hex(6)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = crate::plugins::memory::Store::Files { dir: dir.clone(), keyring: false };
+    let empty = crate::panel::memory_page(&store).text();
+    assert!(empty.contains("Nothing remembered yet"), "{empty}");
+    store.add("The user writes Rust").unwrap();
+    let page = crate::panel::memory_page(&store);
+    let text = page.text();
+    assert!(text.contains("The user writes Rust") && text.contains("Forget everything"), "{text}");
+    assert_eq!(page.focus, crate::picker::Focus::Body, "it opens on the first entry");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The line under the box shows this session's totals, as /usage does: what a resumed conversation already spent is
+/// read back from the ledger, instead of starting again from 0.
+#[test]
+fn a_sessions_token_totals_come_back_with_it() {
+    let id = format!("20261217-120000-{}", crate::util::random_hex(6));
+    crate::stats::record_request(&id, "m", 100, 7, None);
+    crate::stats::record_request(&id, "m", 150, 3, None);
+    assert_eq!(crate::session_totals(&id), (250, 10));
+    assert_eq!(crate::session_totals("20261217-120000-none00"), (0, 0));
+}
+
+/// The model is told which model it is, and after a switch the next request names the new one; the setting off leaves
+/// the prompt as it was.
+#[test]
+fn the_prompt_names_the_model_answering_and_follows_a_switch() {
+    let dir = temp();
+    let mut agent = agent("http://127.0.0.1:9", &dir, permissions::Mode::Default);
+    agent.build_system();
+    assert!(agent.system_prompt().contains("You are running as the model m."), "{}", agent.system_prompt());
+    agent.model = "deepseek-v4.1-flash-at-hzdr".into();
+    agent.build_system();
+    assert!(agent.system_prompt().contains("You are running as the model deepseek-v4.1-flash-at-hzdr."));
+    assert!(!agent.system_prompt().contains("model m."), "the old name is gone");
+    agent.name_model = false;
+    agent.build_system();
+    assert!(!agent.system_prompt().contains("You are running as the model"), "off: as before");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An alias names nothing a model would recognise: the endpoint's /models says what is behind it (`root`), and the prompt
+/// says both. A long name with a root of its own reads the same way.
+#[test]
+fn an_alias_is_named_with_the_model_behind_it() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            let body = json!({"data": [
+                {"id": "alias-fast", "root": "openai/gpt-oss-120b", "max_model_len": 131072},
+                {"id": "openai/gpt-oss-120b", "root": "openai/gpt-oss-120b"},
+                {"id": "DeepSeek V4.1 Flash 1214 - fast", "root": "/p/scratch/models/DeepSeek-V4.1-Flash-1214/"}
+            ]})
+            .to_string();
+            let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+        }
+    });
+    let dir = temp();
+    let mut agent = agent(&address, &dir, permissions::Mode::Default);
+    agent.model = "alias-fast".into();
+    agent.build_system();
+    assert!(agent.system_prompt().contains("You are running as the model alias-fast, which is openai/gpt-oss-120b."), "{}", agent.system_prompt());
+    // A name that is the model itself is not said twice.
+    agent.model = "openai/gpt-oss-120b".into();
+    agent.build_system();
+    assert!(agent.system_prompt().contains("You are running as the model openai/gpt-oss-120b. "), "{}", agent.system_prompt());
+    // A root that is a path on the server: only the model's own name, not where it sits.
+    agent.model = "DeepSeek V4.1 Flash 1214 - fast".into();
+    agent.build_system();
+    assert!(agent.system_prompt().contains("which is DeepSeek-V4.1-Flash-1214."), "{}", agent.system_prompt());
+    assert!(!agent.system_prompt().contains("/p/scratch"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A chat begun with a command is called by what was typed, not by the briefing the command made of it.
+#[test]
+fn a_chat_begun_with_a_command_is_named_by_it() {
+    let dir = temp();
+    let mut agent = agent("http://127.0.0.1:9", &dir, permissions::Mode::Default);
+    crate::name_by_command(&mut agent, "swarm", "fix the parser");
+    agent.session.push(crate::llm::Message::user("Use swarm:\n\nbriefing…"));
+    assert_eq!(agent.session.title(), "/swarm fix the parser");
+    // Later commands do not rename it.
+    crate::name_by_command(&mut agent, "review", "x");
+    assert_eq!(agent.session.title(), "/swarm fix the parser");
+    let _ = std::fs::remove_dir_all(&dir);
 }

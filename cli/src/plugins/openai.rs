@@ -21,9 +21,23 @@ pub struct OpenAi {
     /// so the wasted round-trip happens once rather than on every request, and so the pages can say the
     /// effort is being ignored instead of showing a level that never leaves the machine.
     no_effort: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// The endpoint's model list and when it was read, kept a minute: the context window and the real model behind an
+    /// alias both come from it, and both are asked for at the start and at every /model.
+    listing: std::sync::Mutex<Option<(std::time::Instant, Value)>>,
 }
 
 impl OpenAi {
+    /// This model's entry in the endpoint's list, read at most once a minute.
+    fn entry(&self, model: &str) -> Option<Value> {
+        let mut kept = self.listing.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(60)) {
+            let key = self.live_key().ok()?;
+            let response = crate::http::check(self.agent.get(&format!("{}/models", self.endpoint)).header("Authorization", &format!("Bearer {key}")).call()).ok()?;
+            *kept = Some((std::time::Instant::now(), crate::http::json(response).ok()?));
+        }
+        kept.as_ref()?.1["data"].as_array()?.iter().find(|m| m["id"].as_str() == Some(model)).cloned()
+    }
+
     pub fn new(endpoint: &str, key: String, allow_insecure: bool) -> Result<OpenAi, String> {
         let endpoint = endpoint.trim().trim_end_matches('/').to_string();
         let host = endpoint.split("://").nth(1).unwrap_or_default().split(['/', ':']).next().unwrap_or_default();
@@ -35,7 +49,7 @@ impl OpenAi {
             return Err(format!("{endpoint} is not an http(s) address"));
         }
         let agent = crate::http::agent(Duration::from_secs(20), Some(SILENCE));
-        Ok(OpenAi { endpoint, key, agent, no_effort: Default::default() })
+        Ok(OpenAi { endpoint, key, agent, no_effort: Default::default(), listing: Default::default() })
     }
 
     /// The same, giving up after `silence` without a byte instead of `SILENCE` (the tests' short wait).
@@ -315,11 +329,17 @@ impl Provider for OpenAi {
     }
 
     fn context_length(&self, model: &str) -> Option<u64> {
-        let key = self.live_key().ok()?;
-        let response = crate::http::check(self.agent.get(&format!("{}/models", self.endpoint)).header("Authorization", &format!("Bearer {key}")).call()).ok()?;
-        let v: Value = crate::http::json(response).ok()?;
-        let entry = v["data"].as_array()?.iter().find(|m| m["id"].as_str() == Some(model))?;
-        crate::context::from_entry(entry)
+        crate::context::from_entry(&self.entry(model)?)
+    }
+
+    /// What `/models` says is behind this name: Blablador's aliases and long names have a `root`, the model itself
+    /// (`alias-fast` is `openai/gpt-oss-120b`).
+    fn model_root(&self, model: &str) -> Option<String> {
+        let root = self.entry(model)?["root"].as_str()?.trim().to_string();
+        // Some roots are where the weights sit on the server (/p/scratch/…/DeepSeek-V4.1-Flash-1214): the model is the
+        // last part, and the server's paths are not the model's business.
+        let root = if root.starts_with('/') { root.rsplit('/').find(|p| !p.is_empty()).unwrap_or_default().to_string() } else { root };
+        (!root.is_empty() && root != model).then_some(root)
     }
 }
 

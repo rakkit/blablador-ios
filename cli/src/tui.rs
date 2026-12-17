@@ -219,6 +219,19 @@ struct Question {
     summary: String,
     reason: String,
     answer: Sender<Approval>,
+    /// Asked every time: Yes and No only, with no Always to remember.
+    once: bool,
+}
+
+impl Question {
+    /// The buttons it offers, in order.
+    fn buttons(&self) -> Vec<(&'static str, Approval)> {
+        if self.once {
+            vec![(" Yes (y) ", Approval::Once), (" No (n) ", Approval::No)]
+        } else {
+            vec![(" Yes (y) ", Approval::Once), (" Always here (a) ", Approval::Always), (" No (n) ", Approval::No)]
+        }
+    }
 }
 
 /// An agent's conversation, as the transcript shows it while you are looking at that agent.
@@ -228,11 +241,24 @@ struct Viewed {
     name: String,
     /// Whether it is on a board, so whether anything you type can reach it.
     member: bool,
+    /// Over for good. Its conversation is still there to read, which is why you can go into it from the
+    /// Retired page of /jobs, but nothing typed here can reach it: a line sent to one was written to a mailbox
+    /// nobody reads and then waited for an answer that never came. Re-read with its log, so one that retires
+    /// while you are looking at it stops taking messages too.
+    retired: bool,
     /// What it has said, newest last, re-read as it works.
     lines: Vec<(bool, String)>,
     /// How big its log was when that was read, so an unchanged log is not parsed again.
     size: u64,
     looked: Option<Instant>,
+    /// Another conversation, opened from /jobs to read: its session id. Only shown, never written to — it is not
+    /// running, and a line sent to it would start it in the background. `/resume` takes it up for real.
+    past: Option<String>,
+}
+
+/// Whether the agent is retired, by its record.
+fn is_retired(id: &str) -> bool {
+    crate::registry::find(id).is_some_and(|a| a.state == crate::registry::State::Retired)
 }
 
 /// A duration in the fewest characters that still say it: 48s, 3m 12s, 1h 04m.
@@ -278,7 +304,8 @@ fn strip(s: &State) -> Vec<Running> {
         if !rows.iter().any(|r| r.id == seen.id) {
             // Shown as a row of its own so there is always something marked as where you are.
             let known = s.tree.iter().find(|(_, _, row)| row.id == seen.id).map(|(_, _, row)| row.clone());
-            rows.insert(0, known.unwrap_or(Running { name: seen.name.clone(), doing: "idle".into(), member: seen.member, id: seen.id.clone(), job: None, seconds: 0, tokens: 0 }));
+            let doing = if seen.past.is_some() { "read only" } else { "idle" };
+            rows.insert(0, known.unwrap_or(Running { name: seen.name.clone(), doing: doing.into(), member: seen.member, id: seen.id.clone(), job: None, seconds: 0, tokens: 0 }));
         }
     }
     rows
@@ -366,23 +393,24 @@ struct Info {
     name: String,
     input_tokens: u64,
     output_tokens: u64,
-    /// The last answer's time to first word and tokens per second.
-    speed: Option<String>,
     /// How congested the model looked at its last answer: the coloured dot beside its name.
     congestion: Option<crate::speed::Congestion>,
     /// The open pull request of this repository, shown on the status line.
     pr: Option<Pr>,
+    /// The permission mode, first on the line under the box: which questions bla will ask is the thing most worth
+    /// seeing at a glance. Read from the permissions plugin once a second, and set by Shift+Tab.
+    mode: String,
+    /// Whether this chat has been in yolo (started in it, or `/yolo` typed): only then does Shift+Tab come round to it.
+    /// Never asking is a choice to type, not something to land on by pressing a key once too often.
+    yolo_ok: bool,
 }
 
 use crate::plugins::context::Pr;
 
 impl Info {
+    /// The counts are this conversation's, whichever model sent them, so a switch keeps them.
     fn switch_model(&mut self, model: &str) {
-        if self.model != model {
-            self.input_tokens = 0;
-            self.speed = None;
-            self.model = model.to_string();
-        }
+        self.model = model.to_string();
     }
 }
 
@@ -402,6 +430,21 @@ impl Picker {
     pub fn new(title: &str, command: &str, choices: Vec<(String, String, String, bool)>) -> Picker {
         let selected = choices.iter().position(|c| c.3).unwrap_or(0);
         Picker { title: title.into(), command: command.into(), choices, filter: String::new(), selected, top: 0 }
+    }
+
+    /// What Enter would send now, for a test.
+    #[cfg(test)]
+    pub fn first_choice(&self) -> Option<String> {
+        self.choose(0)
+    }
+
+    /// Opens already narrowed to what was typed after the command: `/model qwen` shows the models with qwen in the name.
+    pub fn filtered(mut self, text: &str) -> Picker {
+        self.filter = text.trim().to_string();
+        if let Some(&first) = self.shown().first() {
+            self.selected = first;
+        }
+        self
     }
 
     /// The indices of the choices that match what was typed.
@@ -480,6 +523,9 @@ struct State {
     accept_empty: bool,
     /// The suggestions were closed with Esc for this input.
     hide_suggestions: bool,
+    /// The project's files, for `@` to offer, and when they were listed: listed again after a few seconds, so a file
+    /// made a moment ago can be picked.
+    files: Option<(Instant, Vec<String>)>,
     selection: Option<(Point, Point)>,
     dragging: Option<Drag>,
     /// Where a selection in the input box started; it runs from here to the cursor.
@@ -549,6 +595,7 @@ impl State {
             sessions: None,
             accept_empty: false,
             hide_suggestions: false,
+            files: None,
             selection: None,
             dragging: None,
             input_anchor: None,
@@ -556,7 +603,7 @@ impl State {
             chord_x: false,
             toast: None,
             quit_armed: None,
-            info: Info { model: String::new(), effort: String::new(), cwd: String::new(), name: String::new(), input_tokens: 0, output_tokens: 0, speed: None, congestion: None, pr: None },
+            info: Info { model: String::new(), effort: String::new(), cwd: String::new(), name: String::new(), input_tokens: 0, output_tokens: 0, congestion: None, pr: None, mode: String::new(), yolo_ok: false },
             voice: None,
             hits: Hits::default(),
             stop: false,
@@ -594,6 +641,49 @@ impl State {
         self.cursor = self.input.len();
         self.hide_suggestions = false;
         self.suggestion = 0;
+    }
+
+    /// The `@word` the cursor is in: where its `@` is, and what follows it so far.
+    fn mention(&self) -> Option<(usize, String)> {
+        let before = &self.input[..self.cursor.min(self.input.len())];
+        let start = before.iter().rposition(|c| c.is_whitespace()).map(|i| i + 1).unwrap_or(0);
+        (before.get(start) == Some(&'@')).then(|| (start, before[start + 1..].iter().collect()))
+    }
+
+    /// Files matching the `@word` being typed, best first: a name that starts with it, then one that has it, then a path
+    /// that has it. The way to attach a file without remembering where it is.
+    fn file_matches(&mut self) -> Vec<String> {
+        if self.browsing.is_some() || self.hide_suggestions || self.question.is_some() || self.input.first() == Some(&'/') {
+            return Vec::new();
+        }
+        let Some((_, typed)) = self.mention() else { return Vec::new() };
+        if self.files.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(10)) {
+            self.files = Some((Instant::now(), project_files(&std::env::current_dir().unwrap_or_default())));
+        }
+        let typed = typed.to_lowercase();
+        let mut found: Vec<(u8, usize, &String)> = self
+            .files
+            .as_ref()
+            .map(|(_, f)| f.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|path| {
+                let lower = path.to_lowercase();
+                let name = lower.rsplit('/').next().unwrap_or(&lower);
+                let rank = if name.starts_with(&typed) {
+                    0
+                } else if name.contains(&typed) {
+                    1
+                } else if lower.contains(&typed) {
+                    2
+                } else {
+                    return None;
+                };
+                Some((rank, path.len(), path))
+            })
+            .collect();
+        found.sort();
+        found.into_iter().take(50).map(|(_, _, p)| p.clone()).collect()
     }
 
     /// Commands matching what is typed, while the input is a / command without arguments yet.
@@ -681,6 +771,7 @@ impl Screen {
             sessions: None,
             accept_empty: false,
             hide_suggestions: false,
+            files: None,
             selection: None,
             dragging: None,
             input_anchor: None,
@@ -688,7 +779,7 @@ impl Screen {
             chord_x: false,
             toast: None,
             quit_armed: None,
-            info: Info { model: String::new(), effort: String::new(), cwd: String::new(), name: String::new(), input_tokens: 0, output_tokens: 0, speed: None, congestion: None, pr: None },
+            info: Info { model: String::new(), effort: String::new(), cwd: String::new(), name: String::new(), input_tokens: 0, output_tokens: 0, congestion: None, pr: None, mode: String::new(), yolo_ok: false },
             voice: None,
             hits: Hits::default(),
             stop: false,
@@ -769,6 +860,15 @@ impl Screen {
         self.state.lock().unwrap().now = Some(now);
     }
 
+    /// This session's totals so far, from the ledger: at the start, and when another conversation is taken up. Counting
+    /// from when bla opened showed 0 after every /resume.
+    pub fn set_usage(&self, input: u64, output: u64) {
+        self.with(|s| {
+            s.info.input_tokens = input;
+            s.info.output_tokens = output;
+        });
+    }
+
     pub fn usage_counts(&self) -> (u64, u64) {
         let s = self.state.lock().unwrap();
         (s.info.input_tokens, s.info.output_tokens)
@@ -784,9 +884,34 @@ impl Screen {
             .as_ref()
             .map(|a| if a.name.trim().is_empty() { a.kind.label().to_string() } else { a.name.clone() })
             .unwrap_or_else(|| id.to_string());
-        let member = found.map(|a| a.kind == crate::registry::Kind::Member).unwrap_or(false);
+        let member = found.as_ref().map(|a| a.kind == crate::registry::Kind::Member).unwrap_or(false);
+        let retired = found.is_some_and(|a| a.state == crate::registry::State::Retired);
         self.with(|s| {
-            s.viewing = Some(Viewed { id: id.to_string(), name: crate::util::clip(&name, 18).to_string(), member, lines, size: 0, looked: Some(Instant::now()) });
+            s.viewing = Some(Viewed { id: id.to_string(), name: crate::util::clip(&name, 18).to_string(), member, retired, lines, size: 0, looked: Some(Instant::now()), past: None });
+            // On the way back, so Enter goes back. Left where it was, it could sit on the agent you are in, and Enter
+            // went into that same agent again: nothing changed, and there seemed to be no way out.
+            s.agent_row = 0;
+            s.top = None;
+        });
+    }
+
+    /// Opens another conversation to read, the way an agent is gone into: the strip's first row comes back here. For a
+    /// piece of work from /jobs, whose conversation is not this one.
+    pub fn view_conversation(&self, session: &str, name: &str) {
+        let id = crate::registry::id_for_session(session);
+        let lines = agent_lines(&id);
+        self.with(|s| {
+            s.viewing = Some(Viewed {
+                id,
+                name: crate::util::clip(name, 18).to_string(),
+                member: false,
+                retired: false,
+                lines,
+                size: 0,
+                looked: Some(Instant::now()),
+                past: Some(session.to_string()),
+            });
+            s.agent_row = 0;
             s.top = None;
         });
     }
@@ -895,6 +1020,11 @@ impl Screen {
 
     /// Waits for the next line the user sends; None when they quit.
     pub fn read_line(&mut self) -> Option<String> {
+        // A quit asked for during the turn that just ended: no queued message is sent after it.
+        if QUIT.load(Ordering::Relaxed) {
+            QUIT_SEEN.store(true, Ordering::Relaxed);
+            return None;
+        }
         // A steer that came too late for the answer it meant is the next message.
         let late = self.with(|s| {
             s.busy = false;
@@ -1136,7 +1266,7 @@ impl Ui for Screen {
     fn approve(&mut self, name: &str, summary: &str, reason: &str) -> Approval {
         let (send, receive) = channel();
         self.with(|s| {
-            s.question = Some(Question { name: name.to_string(), summary: clean(summary), reason: clean(reason), answer: send });
+            s.question = Some(Question { name: name.to_string(), summary: clean(summary), reason: clean(reason), answer: send, once: false });
             s.selected_button = 0;
             s.top = None;
         });
@@ -1150,6 +1280,18 @@ impl Ui for Screen {
             s.push(Item::new(Kind::Notice, format!("{name} {what}")));
         });
         answer
+    }
+
+    fn approve_once(&mut self, name: &str, summary: &str, reason: &str) -> bool {
+        let (send, receive) = channel();
+        self.with(|s| {
+            s.question = Some(Question { name: name.to_string(), summary: clean(summary), reason: clean(reason), answer: send, once: true });
+            s.selected_button = 0;
+            s.top = None;
+        });
+        let yes = !matches!(receive.recv().unwrap_or(Approval::No), Approval::No);
+        self.with(|s| s.push(Item::new(Kind::Notice, format!("{name} {}", if yes { "allowed, this once" } else { "declined" }))));
+        yes
     }
 
     fn notice(&mut self, text: &str) {
@@ -1166,9 +1308,10 @@ impl Ui for Screen {
         });
     }
 
+    /// Every request's tokens, added to this session's totals: what /usage says for "This session".
     fn usage(&mut self, usage: &Usage) {
         self.with(|s| {
-            s.info.input_tokens = usage.input;
+            s.info.input_tokens += usage.input;
             s.info.output_tokens += usage.output;
         });
     }
@@ -1179,7 +1322,6 @@ impl Ui for Screen {
             // Under the answer too, dim, as the apps show each reply's time: the status line alone went unnoticed.
             s.items.push(Item::new(Kind::Notice, line.clone()));
             s.changed();
-            s.info.speed = Some(line);
             s.info.congestion = congestion;
         });
     }
@@ -1590,6 +1732,11 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
     // Who is working, re-read about once a second: it comes off disk and only changes when an agent does.
     if s.looked.is_none_or(|at| at.elapsed() > Duration::from_millis(900)) {
         s.looked = Some(Instant::now());
+        // The mode, which /yolo and /safe change as well as Shift+Tab.
+        if let Some(Ok(mode)) = s.now.clone().and_then(|now| now("permission-mode", "")) {
+            s.info.yolo_ok |= mode == "yolo";
+            s.info.mode = mode;
+        }
         // This conversation's tree, not every agent on the machine — one file, by where records are kept.
         // Another chat's workers are not yours to watch or talk to, and listing them beside "main" says they
         // are. The whole tree is kept, not just the top level, so going into an agent can show *its* agents.
@@ -1720,6 +1867,7 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
             if size != seen.size || seen.lines.is_empty() {
                 seen.size = size;
                 seen.lines = agent_lines(&seen.id);
+                seen.retired = is_retired(&seen.id);
             }
         }
         let seen = s.viewing.clone().expect("just checked");
@@ -1878,7 +2026,7 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
             Rect { y: inner.y + 1, height: 1, ..inner },
         );
         let mut x = inner.x;
-        for (i, (label, answer)) in [(" Yes (y) ", Approval::Once), (" Always here (a) ", Approval::Always), (" No (n) ", Approval::No)].into_iter().enumerate()
+        for (i, (label, answer)) in q.buttons().into_iter().enumerate()
         {
             let w = label.width() as u16;
             let style = if i == s.selected_button {
@@ -1916,6 +2064,13 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
         if at > 10 {
             frame.buffer_mut().set_string(at, r.y, &label, Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
         }
+    } else if !s.info.name.is_empty() {
+        // Which conversation this is, where the eye already is: after /resume or /rename, and with two terminals open.
+        let label = format!(" {} ", crate::util::clip(&s.info.name, (r.width as usize / 2).max(12)));
+        let at = r.width.saturating_sub(label.width() as u16 + 2);
+        if at > 10 {
+            frame.buffer_mut().set_string(at, r.y, &label, dim);
+        }
     }
     hits.input = inner;
     let layout = input_layout(&s.input, inner_width);
@@ -1928,7 +2083,13 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
                 // Anything can be written to now: a member on its board, and anything else by waking it on
                 // its own conversation. Saying it "reports when it is done" was true only while it was
                 // running, and told you not to try exactly when trying would have worked.
-                &format!("Message @{}… · ↑ to main, Enter comes back", seen.name)
+                if let Some(session) = &seen.past {
+                    &format!("{}: shown here to read · /resume {session} takes it up · Enter or Esc goes back", seen.name)
+                } else if seen.retired {
+                    &format!("@{} is retired: read only · Enter or Esc goes back", seen.name)
+                } else {
+                    &format!("Message @{}… · Enter on the empty box or Esc goes back", seen.name)
+                }
             } else if s.busy && crate::jobs::foreground().is_some() {
                 "Ctrl-B (or Ctrl-X Ctrl-B) puts it in the background · Esc stops it"
             } else if s.busy && !s.queued.is_empty() { "↑ edits the queued message · Ctrl-X Ctrl-S sends it now · Esc stops the answer" } else if s.busy { "Enter queues a message · Ctrl-X Ctrl-S sends it now · Esc stops it" } else { "Ask anything · / commands · @file · !shell · Shift-Enter new line" };
@@ -2034,6 +2195,21 @@ fn draw(frame: &mut Frame, s: &mut State, tick: usize) {
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), Rect { x: 0, y, width: area.width, height: 1 });
 
+    // Files for the `@word` being typed, over the conversation just above the input, the way commands are.
+    let files = s.file_matches();
+    if !files.is_empty() {
+        s.suggestion = s.suggestion.min(files.len() - 1);
+        let rows = files.len().min(SUGGESTIONS_SHOWN).min(r.y as usize).max(1);
+        let first = s.suggestion.saturating_sub(rows - 1).min(files.len() - rows);
+        let top = r.y.saturating_sub(rows as u16);
+        for (n, path) in files.iter().enumerate().skip(first).take(rows) {
+            let row = Rect { x: 1, y: top + (n - first) as u16, width: area.width.saturating_sub(2), height: 1 };
+            let arrow = if n == first && first > 0 { "↑" } else if n + 1 == first + rows && first + rows < files.len() { "↓" } else { " " };
+            let style = if n == s.suggestion { Style::default().fg(Color::Black).bg(ACCENT) } else { Style::default() };
+            frame.render_widget(Clear, row);
+            frame.render_widget(Paragraph::new(Line::from(Span::styled(format!("{arrow}@{path}"), style))).style(style), row);
+        }
+    }
     // / suggestions, over the conversation just above the input.
     let suggestions = s.suggestions();
     if !suggestions.is_empty() {
@@ -2121,31 +2297,112 @@ fn tokens(n: u64) -> String {
 
 // ---------- Input ----------
 
-/// The line under the input: model, effort, tokens, what they would cost at commercial rates, and the folder.
-/// The cost only appears once there are tokens to count.
-fn status(info: &Info) -> String {
-    let mut parts = vec![info.model.clone()];
+/// One piece of the line under the box, and how soon it gives way when the line is too narrow: the highest goes first,
+/// and 0 never does.
+struct Piece {
+    text: String,
+    gives_way: u8,
+    kind: PieceKind,
+}
+
+#[derive(PartialEq)]
+enum PieceKind {
+    Model,
+    Pr,
+    Other,
+}
+
+/// What the mode says first, and the hint after it that goes as soon as room is short.
+const MODE_HINT: &str = " (shift+tab to cycle)";
+
+fn mode_text(info: &Info) -> String {
+    if info.mode.is_empty() { String::new() } else { format!("⏵⏵ {} mode", info.mode) }
+}
+
+/// The line under the input box, fitted to `width`: the mode, the model and the tokens always; then whatever else fits,
+/// giving way in this order when it does not — the Shift+Tab hint, the price, the effort, an audit's progress, the PR
+/// link. No folder (/status has it) and no speed (it is under every answer): a line that ran off the edge showed
+/// neither anyway.
+fn status_pieces(info: &Info, width: usize) -> (bool, Vec<Piece>) {
+    let model = format!("{}{}", short_model(&info.model), if info.congestion.is_some() { " ●" } else { "" });
+    let mut pieces = vec![Piece { text: model, gives_way: 0, kind: PieceKind::Model }];
     if !info.effort.is_empty() {
-        parts.push(format!("effort {}", info.effort));
+        pieces.push(Piece { text: format!("effort {}", info.effort), gives_way: 3, kind: PieceKind::Other });
     }
-    parts.push(format!("{} tokens in · {} out", tokens(info.input_tokens), tokens(info.output_tokens)));
+    // Sent and received, as arrows: the words took a quarter of the line.
+    pieces.push(Piece { text: format!("↑ {} ↓ {}", tokens(info.input_tokens), tokens(info.output_tokens)), gives_way: 0, kind: PieceKind::Other });
     if info.input_tokens + info.output_tokens > 0 {
-        parts.push(price::line(info.input_tokens, info.output_tokens));
-    }
-    if let Some(speed) = &info.speed {
-        parts.push(speed.clone());
-    }
-    parts.push(info.cwd.clone());
-    if !info.name.is_empty() {
-        parts.push(info.name.clone());
+        pieces.push(Piece { text: price::line(info.input_tokens, info.output_tokens), gives_way: 4, kind: PieceKind::Other });
     }
     if let Some(audit) = audit_line() {
-        parts.push(audit);
+        pieces.push(Piece { text: audit, gives_way: 2, kind: PieceKind::Other });
     }
     if let Some(pr) = &info.pr {
-        parts.push(pr_label(pr));
+        pieces.push(Piece { text: pr_label(pr), gives_way: 1, kind: PieceKind::Pr });
     }
-    format!("  {}", parts.join(" · "))
+    let mut hint = !info.mode.is_empty();
+    while status_text(info, hint, &pieces).width() > width {
+        if hint {
+            hint = false;
+            continue;
+        }
+        match pieces.iter().enumerate().filter(|(_, p)| p.gives_way > 0).max_by_key(|(_, p)| p.gives_way).map(|(i, _)| i) {
+            Some(i) => {
+                pieces.remove(i);
+            }
+            None => break,
+        }
+    }
+    (hint, pieces)
+}
+
+fn status_text(info: &Info, hint: bool, pieces: &[Piece]) -> String {
+    let mut out = String::from("  ");
+    let mode = mode_text(info);
+    if !mode.is_empty() {
+        out.push_str(&mode);
+        if hint {
+            out.push_str(MODE_HINT);
+        }
+        out.push_str(" · ");
+    }
+    out.push_str(&pieces.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join(" · "));
+    out
+}
+
+/// The whole line as text, with room for all of it.
+#[cfg(test)]
+fn status(info: &Info) -> String {
+    let (hint, pieces) = status_pieces(info, usize::MAX);
+    status_text(info, hint, &pieces)
+}
+
+/// A model's name short enough to leave the line room: Blablador's own names are a name and then a sentence about it
+/// ("DeepSeek V4.1 Flash 1214 - fast reasoning & coding, 1M context"), so the part before " - " when that is a name.
+fn short_model(model: &str) -> String {
+    let head = model.split(" - ").next().unwrap_or(model).trim();
+    let name = if head.chars().count() >= 8 { head } else { model };
+    if name.chars().count() <= 30 { name.to_string() } else { name.chars().take(29).chain(['…']).collect() }
+}
+
+/// The mode after this one, for Shift+Tab: default, careful, plan, and round again — with yolo only in a chat that
+/// has been in it.
+fn next_mode(now: &str, yolo_ok: bool) -> &'static str {
+    match now {
+        "default" => "careful",
+        "careful" => "plan",
+        "plan" if yolo_ok => "yolo",
+        _ => "default",
+    }
+}
+
+/// Shift+Tab: the next mode, straight away (also in the middle of an answer), through the permissions plugin.
+fn cycle_mode(s: &mut State) {
+    let Some(now) = s.now.clone() else { return };
+    let next = next_mode(&s.info.mode, s.info.yolo_ok);
+    if let Some(Ok(mode)) = now("permission-mode", next) {
+        s.info.mode = mode;
+    }
 }
 
 /// What a pull request looks like on the status line: `PR#39`.
@@ -2153,42 +2410,74 @@ fn pr_label(pr: &Pr) -> String {
     format!("PR#{}", pr.number)
 }
 
-/// The spans of the status line, and where the PR# link sits (x, width) when the folder has an open pull
-/// request and the link fits in `width`. The link is underlined; a click opens it.
+/// The spans of the status line, fitted to `width`, and where the PR# link sits (x, width) when there is one and it
+/// fits. The link is underlined; a click opens it.
 fn status_line(info: &Info, width: u16) -> (Vec<Span<'static>>, Option<(u16, u16)>) {
     let dim = Style::default().fg(Color::DarkGray);
-    let text = status(info);
-    let link = info.pr.as_ref().map(pr_label);
-    let (head, tail) = match &link {
-        Some(label) => match text.strip_suffix(label.as_str()) {
-            Some(prefix) => (prefix.to_string(), Some(label.clone())),
-            None => (text, None),
-        },
-        None => (text, None),
-    };
-    let mut spans = match (info.congestion, head.strip_prefix(&format!("  {}", info.model))) {
-        (Some(c), Some(rest)) => {
-            let colour = match c {
-                crate::speed::Congestion::Clear => Color::Green,
-                crate::speed::Congestion::Busy => Color::Yellow,
-                crate::speed::Congestion::Congested => Color::Red,
-            };
-            vec![
-                Span::styled(format!("  {}", info.model), dim),
-                Span::styled(" ●", Style::default().fg(colour)),
-                Span::styled(rest.to_string(), dim),
-            ]
+    let (hint, pieces) = status_pieces(info, width as usize);
+    let mut spans = vec![Span::styled("  ", dim)];
+    let mode = mode_text(info);
+    if !mode.is_empty() {
+        // The one that asks nothing in red, the one that changes nothing in cyan.
+        let colour = match info.mode.as_str() {
+            "yolo" => Color::Red,
+            "plan" => Color::Cyan,
+            "careful" => Color::Yellow,
+            _ => Color::Gray,
+        };
+        spans.push(Span::styled(mode, Style::default().fg(colour).add_modifier(Modifier::BOLD)));
+        if hint {
+            spans.push(Span::styled(MODE_HINT, dim));
         }
-        _ => vec![Span::styled(head.clone(), dim)],
-    };
+        spans.push(Span::styled(" · ", dim));
+    }
     let mut at = None;
-    if let Some(label) = tail {
-        let x = head.width() as u16;
-        let w = label.width() as u16;
-        if x + w <= width {
-            at = Some((x, w));
+    for (i, piece) in pieces.into_iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(" · ", dim));
         }
-        spans.push(Span::styled(label, Style::default().fg(LINK).add_modifier(Modifier::UNDERLINED)));
+        let x = spans.iter().map(|s| s.content.width()).sum::<usize>() as u16;
+        match piece.kind {
+            PieceKind::Model => match (info.congestion, piece.text.strip_suffix(" ●")) {
+                (Some(c), Some(name)) => {
+                    let colour = match c {
+                        crate::speed::Congestion::Clear => Color::Green,
+                        crate::speed::Congestion::Busy => Color::Yellow,
+                        crate::speed::Congestion::Congested => Color::Red,
+                    };
+                    spans.push(Span::styled(name.to_string(), dim));
+                    spans.push(Span::styled(" ●", Style::default().fg(colour)));
+                }
+                _ => spans.push(Span::styled(piece.text, dim)),
+            },
+            PieceKind::Pr => {
+                let w = piece.text.width() as u16;
+                if x + w <= width {
+                    at = Some((x, w));
+                }
+                spans.push(Span::styled(piece.text, Style::default().fg(LINK).add_modifier(Modifier::UNDERLINED)));
+            }
+            PieceKind::Other => spans.push(Span::styled(piece.text, dim)),
+        }
+    }
+    // Still too wide with only what never gives way: cut it, and say so.
+    let total: usize = spans.iter().map(|s| s.content.width()).sum();
+    if total > width as usize && width > 1 {
+        let mut room = width as usize - 1;
+        let mut kept = Vec::new();
+        for span in spans {
+            let w = span.content.width();
+            if w <= room {
+                room -= w;
+                kept.push(span);
+            } else {
+                let cut: String = span.content.chars().scan(0, |used, c| { *used += c.to_string().width(); (*used <= room).then_some(c) }).collect();
+                kept.push(Span::styled(cut, span.style));
+                break;
+            }
+        }
+        kept.push(Span::styled("…", dim));
+        spans = kept;
     }
     (spans, at)
 }
@@ -2353,6 +2642,34 @@ fn input_index(s: &State, x: u16, y: u16) -> usize {
     nearest(&layout, row, x.saturating_sub(s.hits.input.x) as usize)
 }
 
+/// The files under `dir` that `@` can attach, as paths from it: what git would track (ignored files left out), at most
+/// 20,000, nearest first.
+fn project_files(dir: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in ignore::WalkBuilder::new(dir).hidden(true).build().flatten() {
+        if out.len() >= 20_000 {
+            break;
+        }
+        if entry.file_type().is_some_and(|t| t.is_file()) {
+            if let Ok(rel) = entry.path().strip_prefix(dir) {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    out
+}
+
+/// Puts the picked file in place of the `@word` being typed, with a space after it so typing goes on.
+fn pick_file(s: &mut State, path: &str) {
+    let Some((start, _)) = s.mention() else { return };
+    let end = s.cursor.min(s.input.len());
+    let text: Vec<char> = format!("@{path} ").chars().collect();
+    let n = text.len();
+    s.input.splice(start..end, text);
+    s.cursor = start + n;
+    s.suggestion = 0;
+}
+
 fn insert(s: &mut State, text: &str) {
     let chars: Vec<char> = text.replace("\r\n", "\n").replace('\r', "\n").chars().collect();
     let n = chars.len();
@@ -2435,13 +2752,16 @@ fn agent_lines(id: &str) -> Vec<(bool, String)> {
         }
     }
     if out.is_empty() {
-        if let Some(session) = crate::registry::all().into_iter().find(|a| a.id == id).and_then(|a| a.session) {
+        // Its own session, or — for a conversation that never had a record, opened from /jobs — the id is the session.
+        let session = crate::registry::all().into_iter().find(|a| a.id == id).and_then(|a| a.session).unwrap_or_else(|| id.to_string());
+        {
             let path = crate::util::bla_home().join("sessions").join(format!("{session}.jsonl"));
             if let Ok(text) = std::fs::read_to_string(path) {
                 for line in text.lines() {
                     let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
                     let message = &v["message"];
-                    let said = message["content"].as_str().unwrap_or_default().trim();
+                    let parts = message["content"].as_array().map(|p| p.iter().filter_map(|x| x["text"].as_str()).collect::<Vec<_>>().join("\n")).unwrap_or_default();
+                    let said = message["content"].as_str().unwrap_or(&parts).trim();
                     match message["role"].as_str().unwrap_or_default() {
                         "user" if !said.is_empty() => out.push((false, said.to_string())),
                         "assistant" if !said.is_empty() => out.push((true, said.to_string())),
@@ -2525,13 +2845,17 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
     if s.question.is_some() {
         match k.code {
             KeyCode::Char('y') | KeyCode::Char('Y') => answer(s, Approval::Once),
-            KeyCode::Char('a') | KeyCode::Char('A') => answer(s, Approval::Always),
+            KeyCode::Char('a') | KeyCode::Char('A') if s.question.as_ref().is_some_and(|q| !q.once) => answer(s, Approval::Always),
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => answer(s, Approval::No),
             KeyCode::Char('c') if ctrl => answer(s, Approval::No),
             KeyCode::Left | KeyCode::BackTab => s.selected_button = s.selected_button.saturating_sub(1),
-            KeyCode::Right | KeyCode::Tab => s.selected_button = (s.selected_button + 1).min(2),
+            KeyCode::Right | KeyCode::Tab => {
+                let last = s.question.as_ref().map(|q| q.buttons().len()).unwrap_or(1).saturating_sub(1);
+                s.selected_button = (s.selected_button + 1).min(last)
+            }
             KeyCode::Enter => {
-                let a = [Approval::Once, Approval::Always, Approval::No][s.selected_button];
+                let buttons = s.question.as_ref().map(|q| q.buttons()).unwrap_or_default();
+                let a = buttons.get(s.selected_button).map(|(_, a)| *a).unwrap_or(Approval::No);
                 answer(s, a)
             }
             KeyCode::PageUp => scroll(s, -(s.hits.transcript.height as isize - 2)),
@@ -2642,7 +2966,15 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
         return;
     }
     let suggestions = s.suggestions();
+    let files = s.file_matches();
     match k.code {
+        // A file for the `@word` being typed: Enter or Tab puts it in, the arrows move through them, Esc closes them.
+        KeyCode::Enter | KeyCode::Tab if !files.is_empty() => {
+            let path = files[s.suggestion.min(files.len() - 1)].clone();
+            pick_file(s, &path);
+        }
+        KeyCode::Up if !files.is_empty() => s.suggestion = s.suggestion.checked_sub(1).unwrap_or(files.len() - 1),
+        KeyCode::Down if !files.is_empty() => s.suggestion = (s.suggestion + 1) % files.len(),
         KeyCode::Char('c') if ctrl => {
             if s.selection.is_some() {
                 let text = selected_text(s);
@@ -2651,8 +2983,8 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
                 s.toast("Copied.");
             } else if s.busy {
                 if s.quit_armed.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
-                    restore();
-                    std::process::exit(130);
+                    request_quit(s, cancel, lines);
+                    return;
                 }
                 cancel.store(true, Ordering::Relaxed);
                 s.quit_armed = Some(Instant::now());
@@ -2668,13 +3000,13 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
         }
         KeyCode::Char('d') if ctrl && s.input.is_empty() => {
             if s.busy {
-                restore();
-                std::process::exit(130);
+                request_quit(s, cancel, lines);
+                return;
             }
             let _ = lines.send(None);
         }
         KeyCode::Esc => {
-            if !suggestions.is_empty() {
+            if !suggestions.is_empty() || !files.is_empty() {
                 s.hide_suggestions = true;
             } else if s.selection.is_some() {
                 s.selection = None;
@@ -2684,6 +3016,11 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
                     v.hush();
                 }
                 s.toast("Stopping…");
+            } else if s.viewing.is_some() && s.input.is_empty() {
+                // The other way out of an agent or a conversation you went into: straight back to this one.
+                s.viewing = None;
+                s.agent_row = 0;
+                s.top = None;
             } else if let Some(v) = &s.voice {
                 // Not thinking, so the only thing left to stop is the voice reading the last answer.
                 v.hush();
@@ -2712,11 +3049,14 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
             }
             s.viewing = Some(Viewed {
                 lines: agent_lines(&agent.id), size: 0,
+                retired: is_retired(&agent.id),
                 id: agent.id,
                 name: agent.name,
                 member: agent.member,
                 looked: Some(Instant::now()),
+                past: None,
             });
+            s.agent_row = 0;
             s.top = None;
         }
         // Enter on the first row goes up one level: to the agent that started the one you are in, or out to
@@ -2726,7 +3066,7 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
             match above(s).filter(|(id, _)| !id.is_empty()) {
                 Some((parent, name)) => {
                     let member = s.tree.iter().find(|(_, _, row)| row.id == parent).is_some_and(|(_, _, row)| row.member);
-                    s.viewing = Some(Viewed { lines: agent_lines(&parent), size: 0, id: parent, name, member, looked: Some(Instant::now()) });
+                    s.viewing = Some(Viewed { lines: agent_lines(&parent), size: 0, retired: is_retired(&parent), id: parent, name, member, looked: Some(Instant::now()), past: None });
                 }
                 None => s.viewing = None,
             }
@@ -2765,6 +3105,25 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
             if text.trim().is_empty() && (s.busy || !s.accept_empty) {
                 return;
             }
+            // Quitting is not a message to queue behind the turn: it stops the turn.
+            if s.busy && is_quit(&text) {
+                s.set_input("");
+                request_quit(s, cancel, lines);
+                return;
+            }
+            // Refused here, before the box is cleared, so what you wrote is still there to copy somewhere it can
+            // go. Asked of the record, not only the flag, because it may have retired since the screen last looked.
+            if let Some(seen) = &s.viewing {
+                if let Some(session) = seen.past.clone().filter(|_| !text.trim_start().starts_with('/')) {
+                    s.toast(format!("This conversation is only shown here: /resume {session} takes it up. Esc goes back."));
+                    return;
+                }
+                if !text.trim_start().starts_with('/') && (seen.retired || is_retired(&seen.id)) {
+                    let name = seen.name.clone();
+                    s.toast(format!("@{name} is retired: nothing can be sent to it. Esc goes back."));
+                    return;
+                }
+            }
             s.set_input("");
             s.browsing = None;
             s.selection = None;
@@ -2772,15 +3131,9 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
             // command is still a command: /jobs and the rest have to work from wherever you are standing.
             if let Some(seen) = s.viewing.clone() {
                 if !text.trim_start().starts_with('/') {
-                    // A member is posted to on the board. Anything else has a mailbox, which is the point of
-                    // a mailbox: it does not need the other end to be listening at this moment. Refusing to
-                    // carry the message at all was the wrong answer — the box in front of you said
-                    // "Message @name…" and then nothing was sent.
-                    if seen.member {
-                        let _ = lines.send(Some(format!("/swarm tell {} {}", seen.name, text.trim())));
-                    } else {
-                        let _ = lines.send(Some(format!("/send {} {}", seen.id, text.trim())));
-                    }
+                    // Every agent has a mailbox, a team's included: what you type goes there, and for a team's agent
+                    // a private copy goes on the team's board, so its record shows what it was told.
+                    let _ = lines.send(Some(format!("/send {} {}", seen.id, text.trim())));
                     s.top = None;
                     return;
                 }
@@ -2885,6 +3238,8 @@ fn key(s: &mut State, k: KeyEvent, lines: &Sender<Option<String>>, cancel: &Atom
         KeyCode::Home => s.cursor = line_start(s),
         KeyCode::End if s.input.is_empty() => s.top = None,
         KeyCode::End => s.cursor = line_end(s),
+        // The permission mode, at once, whatever is typed or running.
+        KeyCode::BackTab => cycle_mode(s),
         KeyCode::Up if !suggestions.is_empty() => s.suggestion = s.suggestion.checked_sub(1).unwrap_or(suggestions.len() - 1),
         KeyCode::Down if !suggestions.is_empty() => s.suggestion = (s.suggestion + 1) % suggestions.len(),
         KeyCode::Up if shift => scroll(s, -1),
@@ -3342,10 +3697,66 @@ fn run(state: Arc<Mutex<State>>, lines: Sender<Option<String>>, cancel: Arc<Atom
     restore();
 }
 
-/// The terminal went away under us: end bla (and voice mode with it) the way a hang-up would.
+/// The terminal went away under us: end bla (and voice mode with it) the way a hang-up would. There is nobody left
+/// to ask whether background jobs should keep running, so they stop — the answer bla gives when nobody answers.
 fn terminal_gone() -> ! {
     restore();
+    end_everything();
     std::process::exit(129);
+}
+
+/// Set once the user has asked to quit while a turn was running. Seen by `read_line`, which then ends the chat loop
+/// instead of handing over the next queued message, so the usual way out — the question about background jobs, then
+/// the cleanup — is the way out every time.
+static QUIT: AtomicBool = AtomicBool::new(false);
+/// Set when the chat loop has seen `QUIT`, so the watchdog knows the turn did stop.
+static QUIT_SEEN: AtomicBool = AtomicBool::new(false);
+
+/// How long a stopped turn may take to wind down before bla gives up waiting for it.
+const QUIT_GRACE: Duration = Duration::from_secs(10);
+
+/// Quitting while a turn runs. It used to exit on the spot — Ctrl-D, a second Ctrl-C — which skipped the question
+/// about background jobs and every cleanup, so shell jobs kept running with nothing to say so; and `/exit` typed during
+/// a turn was queued like a message, so bla waited for the whole turn first. Now the turn is stopped (its foreground
+/// command with it: tools stop on the same flag Esc sets), and once it has returned the chat loop ends the ordinary way.
+/// A tool that ignores the stop does not get to hold bla open: after `QUIT_GRACE` everything is stopped and bla exits.
+fn request_quit(s: &mut State, cancel: &AtomicBool, lines: &Sender<Option<String>>) {
+    if QUIT.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    cancel.store(true, Ordering::Relaxed);
+    if let Some(v) = &s.voice {
+        v.hush();
+    }
+    s.toast("Stopping the turn, then quitting…");
+    // Wakes `read_line` if the turn has already ended and it is waiting for a line.
+    let _ = lines.send(None);
+    // A test process must not be ended from under its other tests.
+    if cfg!(test) {
+        return;
+    }
+    std::thread::spawn(|| {
+        std::thread::sleep(QUIT_GRACE);
+        if !QUIT_SEEN.load(Ordering::Relaxed) {
+            restore();
+            end_everything();
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "The turn did not stop within {} s, so everything it started was stopped.", QUIT_GRACE.as_secs());
+            std::process::exit(130);
+        }
+    });
+}
+
+/// Stops every job and agent this process started and writes that down, for a way out that cannot ask first.
+fn end_everything() {
+    crate::team::kill_mine();
+    crate::jobs::table().kill_all();
+    crate::registry::retire_tree();
+}
+
+/// Whether a line typed into the box is a request to quit.
+fn is_quit(text: &str) -> bool {
+    matches!(text.trim(), "/exit" | "/quit" | "/q")
 }
 
 #[cfg(test)]
@@ -3391,17 +3802,14 @@ mod tests {
     }
 
     #[test]
-    fn model_switch_invalidates_last_input_but_keeps_output_total() {
+    fn a_model_switch_keeps_the_sessions_totals() {
         let mut state = State::empty();
         let info = &mut state.info;
         info.switch_model("large");
         info.input_tokens = 120_000;
         info.output_tokens = 280;
-        info.switch_model("large");
-        assert_eq!(info.input_tokens, 120_000);
         info.switch_model("small");
-        assert_eq!(info.input_tokens, 0);
-        assert_eq!(info.output_tokens, 280);
+        assert_eq!((info.input_tokens, info.output_tokens, info.model.as_str()), (120_000, 280, "small"));
     }
 
     #[test]
@@ -3413,19 +3821,36 @@ mod tests {
             cwd: "~/code".into(),
             input_tokens,
             output_tokens,
-            speed: None,
             congestion: None,
             pr: None,
+            mode: "careful".into(),
+            yolo_ok: false,
         };
         let fresh = status(&info(0, 0));
-        assert!(fresh.contains("0 tokens in · 0 out"), "{fresh}");
+        assert!(fresh.starts_with("  ⏵⏵ careful mode (shift+tab to cycle) · deepseek"), "the mode comes first: {fresh}");
+        assert!(fresh.contains("↑ 0 ↓ 0"), "{fresh}");
         assert!(!fresh.contains('$'), "nothing spent, no price: {fresh}");
         let used = status(&info(150_000, 20_000));
-        assert!(used.contains("150.0k tokens in · 20.0k out"), "{used}");
+        assert!(used.contains("↑ 150.0k ↓ 20.0k"), "sent and received: {used}");
         assert!(used.contains("≈$2.50 at commercial rates"), "{used}");
-        assert!(used.ends_with("~/code"), "{used}");
-        let timed = status(&Info { speed: Some("0.8 s to first word · 52 tok/s".into()), ..info(1, 1) });
-        assert!(timed.contains("0.8 s to first word · 52 tok/s · ~/code"), "{timed}");
+        assert!(!used.contains("~/code"), "no folder on the line: {used}");
+        assert!(!used.contains("tok/s"), "the speed is under each answer, not here: {used}");
+        // A long model name is cut down to its name.
+        let long = status(&Info { model: "DeepSeek V4.1 Flash 1214 - fast reasoning & coding, 1M context".into(), ..info(1, 1) });
+        assert!(long.contains("· DeepSeek V4.1 Flash 1214 · effort"), "{long}");
+        assert_eq!(short_model("01 - GPT-OSS-120b - an open model released by OpenAI in August"), "01 - GPT-OSS-120b - an open m…");
+        // In a narrow terminal the line fits: the hint goes first, then the price, then the effort; the mode, the model
+        // and the tokens stay.
+        let full = Info { model: "DeepSeek V4.1 Flash 1214 - fast reasoning & coding, 1M context".into(), effort: "high".into(), ..info(9_700, 144) };
+        let width_of = |w: u16| status_line(&full, w).0.iter().map(|s| s.content.width()).sum::<usize>();
+        let text_of = |w: u16| status_line(&full, w).0.iter().map(|s| s.content.to_string()).collect::<String>();
+        let wide = text_of(200);
+        assert!(wide.contains("(shift+tab to cycle)") && wide.contains("commercial") && wide.contains("effort high"), "{wide}");
+        let eighty = text_of(80);
+        assert!(width_of(80) <= 80, "{eighty}");
+        assert!(eighty.contains("careful mode") && eighty.contains("DeepSeek V4.1 Flash 1214") && eighty.contains("↑ 9.7k ↓ 144"), "{eighty}");
+        assert!(!eighty.contains("shift+tab") && !eighty.contains("commercial"), "{eighty}");
+        assert!(width_of(30) <= 30 && text_of(30).ends_with('…'), "cut, and it says so: {}", text_of(30));
         // The hint that used to sit on the right is gone.
         assert!(!used.contains("wheel") && !used.contains("drag") && !used.contains("click"), "{used}");
     }
@@ -3439,9 +3864,10 @@ mod tests {
             cwd: "~/code".into(),
             input_tokens: 10,
             output_tokens: 2,
-            speed: None,
             congestion: None,
             pr: Some(Pr { number: 39, url: "https://github.com/surak/blablador-ios/pull/39".into() }),
+            mode: "default".into(),
+            yolo_ok: false,
         };
         let text = status(&base);
         assert!(text.ends_with(" · PR#39"), "{text}");
@@ -3715,6 +4141,29 @@ mod tests {
     /// grandchild is reachable by walking down, and the first row walks back up one level rather than
     /// throwing you to the top.
     #[test]
+    fn going_into_an_agent_lands_on_the_way_back_and_enter_or_esc_takes_it() {
+        let (tx, _rx) = channel();
+        let cancel = AtomicBool::new(false);
+        let press = |s: &mut State, code| key(s, KeyEvent::new(code, KeyModifiers::NONE), &tx, &cancel);
+        let mut s = State::empty();
+        s.tree = vec![(String::new(), false, Running { name: "calc".into(), doing: String::new(), member: true, id: "calc".into(), job: None, seconds: 1, tokens: 2 })];
+        // Picked on the strip and gone into: the cursor was on calc's row, and Enter there used to go into calc again.
+        s.viewing = None;
+        s.tree[0].1 = true;
+        s.agent_row = 1;
+        press(&mut s, KeyCode::Enter);
+        assert_eq!(s.viewing.as_ref().map(|v| v.id.as_str()), Some("calc"));
+        assert_eq!(s.agent_row, 0, "on the way back");
+        press(&mut s, KeyCode::Enter);
+        assert!(s.viewing.is_none(), "one Enter and you are back");
+        s.agent_row = 1;
+        press(&mut s, KeyCode::Enter);
+        assert!(s.viewing.is_some());
+        press(&mut s, KeyCode::Esc);
+        assert!(s.viewing.is_none(), "Esc on the empty box goes back too");
+    }
+
+    #[test]
     fn the_strip_walks_down_a_tree_and_back_up_one_level() {
         let mut s = State::empty();
         let row = |name: &str, id: &str| Running { name: name.into(), doing: String::new(), member: false, id: id.into(), job: None, seconds: 1, tokens: 2 };
@@ -3729,14 +4178,151 @@ mod tests {
         assert_eq!(above(&s), None, "nothing above this conversation");
 
         // Standing inside the child, its own agent is on the strip and the first row goes back to main.
-        s.viewing = Some(Viewed { id: "child".into(), name: "fixer".into(), member: false, lines: Vec::new(), size: 0, looked: None });
+        s.viewing = Some(Viewed { id: "child".into(), name: "fixer".into(), member: false, retired: false, lines: Vec::new(), size: 0, looked: None, past: None });
         let inside: Vec<String> = strip(&s).iter().map(|r| r.name.clone()).collect();
         assert!(inside.contains(&"reader".to_string()), "a grandchild is reachable by walking down: {inside:?}");
         assert_eq!(above(&s).map(|(id, name)| (id, name)), Some((String::new(), "main".into())));
 
         // Standing inside the grandchild, up is the child — not the root.
-        s.viewing = Some(Viewed { id: "grandchild".into(), name: "reader".into(), member: false, lines: Vec::new(), size: 0, looked: None });
+        s.viewing = Some(Viewed { id: "grandchild".into(), name: "reader".into(), member: false, retired: false, lines: Vec::new(), size: 0, looked: None, past: None });
         assert_eq!(above(&s), Some(("child".to_string(), "fixer".to_string())), "up one level, not all the way home");
+    }
+
+    /// A retired agent can still be gone into, to read what it did, but nothing typed there may be sent: it went
+    /// to a mailbox nobody reads and then hung waiting for an answer. The words stay in the box, and a slash
+    /// command still works from there.
+    #[test]
+    fn nothing_is_sent_to_a_retired_agent_from_its_view() {
+        let (tx, rx) = channel();
+        let cancel = AtomicBool::new(false);
+        let press = |s: &mut State, code| key(s, KeyEvent::new(code, KeyModifiers::NONE), &tx, &cancel);
+        let mut s = screen_for_tests("are you there?");
+        s.viewing = Some(Viewed { id: "gone".into(), name: "fixer".into(), member: false, retired: true, lines: Vec::new(), size: 0, looked: None, past: None });
+        press(&mut s, KeyCode::Enter);
+        assert!(rx.try_recv().is_err(), "nothing is sent");
+        assert_eq!(s.input_text(), "are you there?", "what was typed is kept");
+        assert!(s.toast.as_ref().is_some_and(|(t, _)| t.contains("retired")), "and it says why");
+
+        s.set_input("/jobs");
+        press(&mut s, KeyCode::Enter);
+        assert_eq!(rx.try_recv().ok().flatten().as_deref(), Some("/jobs"), "a command still works from here");
+
+        // The same view of one that is not retired sends, as before.
+        s.viewing.as_mut().unwrap().retired = false;
+        s.set_input("are you there?");
+        press(&mut s, KeyCode::Enter);
+        assert_eq!(rx.try_recv().ok().flatten().as_deref(), Some("/send gone are you there?"));
+    }
+
+    /// A conversation opened from /jobs' Work tab is only read there: nothing typed is sent to it (it would start it in the
+    /// background), and the strip's first row — main — is the way back, as from an agent.
+    #[test]
+    fn another_conversation_opened_from_work_is_read_only_and_main_is_the_way_back() {
+        let (tx, rx) = channel();
+        let cancel = AtomicBool::new(false);
+        let press = |s: &mut State, code| key(s, KeyEvent::new(code, KeyModifiers::NONE), &tx, &cancel);
+        let mut s = screen_for_tests("carry on");
+        s.viewing = Some(Viewed { id: "s-old".into(), name: "proof p1".into(), member: false, retired: false, lines: Vec::new(), size: 0, looked: None, past: Some("s-old".into()) });
+        press(&mut s, KeyCode::Enter);
+        assert!(rx.try_recv().is_err(), "nothing is sent");
+        assert!(s.toast.as_ref().is_some_and(|(t, _)| t.contains("/resume s-old")), "and it says how to take it up");
+        // The strip shows where you are, and its first row goes back to main.
+        let rows = strip(&s);
+        assert!(rows.first().is_some_and(|r| r.name == "proof p1" && r.doing == "read only"), "{:?}", rows.iter().map(|r| &r.name).collect::<Vec<_>>());
+        assert_eq!(above(&s).map(|(_, name)| name).as_deref(), Some("main"));
+        s.set_input("");
+        s.agent_row = 0;
+        press(&mut s, KeyCode::Enter);
+        assert!(s.viewing.is_none(), "back in this conversation");
+    }
+
+    /// `@` offers the project's files as you type, best match first; Enter or Tab puts one in, and the message is sent
+    /// only on the next Enter. An address like a@b.c is not a file mention.
+    #[test]
+    fn at_offers_files_and_enter_puts_one_in() {
+        let (tx, rx) = channel();
+        let cancel = AtomicBool::new(false);
+        let press = |s: &mut State, code| key(s, KeyEvent::new(code, KeyModifiers::NONE), &tx, &cancel);
+        let mut s = screen_for_tests("look at @pars");
+        s.files = Some((Instant::now(), vec!["docs/parsing.md".into(), "src/parser.rs".into(), "src/compare.rs".into(), "README.md".into()]));
+        assert_eq!(s.file_matches(), ["src/parser.rs", "docs/parsing.md"], "both have it in the name; the shorter first");
+        press(&mut s, KeyCode::Down);
+        press(&mut s, KeyCode::Enter);
+        assert_eq!(s.input_text(), "look at @docs/parsing.md ");
+        assert!(rx.try_recv().is_err(), "picking a file sends nothing");
+        assert!(s.file_matches().is_empty(), "past the space the list is gone");
+        s.set_input("mail me at a@b.c");
+        assert!(s.file_matches().is_empty(), "not a mention");
+        s.set_input("@");
+        assert_eq!(s.file_matches().len(), 4, "everything, for a bare @");
+        press(&mut s, KeyCode::Esc);
+        assert!(s.file_matches().is_empty(), "Esc closes it");
+    }
+
+    /// A question asked every time has Yes and No only: no Always button, `a` does nothing, and Enter on the second
+    /// button is No.
+    #[test]
+    fn a_question_asked_every_time_has_no_always() {
+        let (tx, _rx) = channel();
+        let cancel = AtomicBool::new(false);
+        let mut s = State::empty();
+        let (send, receive) = channel();
+        s.question = Some(Question { name: "lean_setup".into(), summary: "install".into(), reason: String::new(), answer: send, once: true });
+        assert_eq!(s.question.as_ref().unwrap().buttons().len(), 2);
+        key(&mut s, KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), &tx, &cancel);
+        assert!(s.question.is_some(), "a is not an answer here");
+        key(&mut s, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), &tx, &cancel);
+        key(&mut s, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), &tx, &cancel);
+        key(&mut s, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx, &cancel);
+        assert!(matches!(receive.recv().unwrap(), Approval::No));
+    }
+
+    /// Shift+Tab goes default, careful, plan and round, at once, through the permissions plugin; yolo is on the way round
+    /// only in a chat that has been in it.
+    #[test]
+    fn shift_tab_cycles_the_mode_and_yolo_only_when_it_was_chosen() {
+        let (tx, _rx) = channel();
+        let cancel = AtomicBool::new(false);
+        let mut s = State::empty();
+        let mode = Arc::new(Mutex::new("default".to_string()));
+        let held = mode.clone();
+        s.now = Some(Arc::new(move |name: &str, args: &str| {
+            (name == "permission-mode").then(|| {
+                if !args.is_empty() {
+                    *held.lock().unwrap() = args.to_string();
+                }
+                Ok(held.lock().unwrap().clone())
+            })
+        }));
+        s.info.mode = "default".into();
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            key(&mut s, KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), &tx, &cancel);
+            seen.push(s.info.mode.clone());
+        }
+        assert_eq!(seen, ["careful", "plan", "default", "careful"]);
+        assert_eq!(*mode.lock().unwrap(), "careful", "the plugin's mode, not only the screen's");
+        s.info.yolo_ok = true;
+        key(&mut s, KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), &tx, &cancel);
+        key(&mut s, KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), &tx, &cancel);
+        assert_eq!(s.info.mode, "yolo");
+    }
+
+    /// Quitting during a turn stops the turn and ends the chat the ordinary way — so the question about background
+    /// jobs is asked — instead of exiting on the spot (Ctrl-D) or waiting behind the turn (`/exit` was queued).
+    #[test]
+    fn quitting_during_a_turn_stops_it_and_does_not_queue() {
+        let (tx, rx) = channel();
+        let cancel = AtomicBool::new(false);
+        let mut s = screen_for_tests("/exit");
+        s.busy = true;
+        key(&mut s, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx, &cancel);
+        assert!(cancel.load(Ordering::Relaxed), "the running turn is told to stop");
+        assert!(QUIT.load(Ordering::Relaxed));
+        assert_eq!(rx.try_recv().ok(), Some(None), "the chat loop is woken to end, not handed a message");
+        assert!(s.queued.is_empty(), "/exit is not queued behind the turn");
+        assert!(is_quit(" /quit ") && is_quit("/q") && !is_quit("/quiet"));
+        QUIT.store(false, Ordering::Relaxed);
     }
 
     #[test]

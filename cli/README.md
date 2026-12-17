@@ -53,7 +53,7 @@ For example, `/effort high` changes thinking effort and `/jobs` shows background
 | --- | --- |
 | Choose a model, resume work, steer or use voice and Telegram | [Terminal sessions](docs/terminal.md) |
 | Manage credentials, updates, permissions and project trust | [Configuration](docs/configuration.md) |
-| Delegate to workers, connect tools or run hooks | [Plugins and swarms](docs/plugins.md) |
+| Delegate to agents or a team, connect tools or run hooks | [Plugins, agents and teams](docs/plugins.md) |
 | Verify a theorem or review an audit report | [Specialized tasks](docs/tasks.md) |
 | Write an external plugin | [JSON-RPC protocol](PLUGINS.md) |
 

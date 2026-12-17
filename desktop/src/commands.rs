@@ -50,7 +50,7 @@ pub const TABLE: &[(&str, &str)] = &[
     ("telegram", "Chat with Blablador in Telegram (set up in Settings)"),
     ("room", "3D room from photos"),
     ("proteins", "Fold, design and sample proteins"),
-    ("proof", "Prove a theorem in Lean 4 (/proof STATEMENT, setup, paper SLUG, swarm, list)"),
+    ("proof", "Prove a theorem in Lean 4 (/proof STATEMENT, setup, paper SLUG, list)"),
     ("audit", "Security audit of a folder by several models (/audit PATH, /audit stop, /audit resume)"),
     ("btw", "Ask something aside, while the reply is written"),
     ("text", "Answers in words again (ends Image, Video or Speech mode)"),

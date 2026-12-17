@@ -124,7 +124,7 @@ impl Store {
         }
     }
 
-    /// Forgets every fact: "Forget everything" in the apps, `/memory forget all` in bla.
+    /// Forgets every fact: "Forget everything" in the apps, and in bla's `/memory` window.
     pub fn forget_all(&self) -> Result<(), String> {
         match self {
             Store::App(app) => run_app(app, &["forget-all"]).map(|_| ()),
@@ -354,11 +354,39 @@ pub struct Memory {
     /// Where bla kept its own memory before.
     old: PathBuf,
     snapshot: Mutex<String>,
+    /// The facts the snapshot holds, so one forgotten in the /memory window can be taken out of it.
+    in_prompt: Mutex<Vec<String>>,
 }
 
 impl Memory {
     pub fn new(old: PathBuf) -> Memory {
-        Memory { store: Arc::new(Store::shared()), old, snapshot: Mutex::new(String::new()) }
+        Memory::with_store(Store::shared(), old)
+    }
+
+    pub fn with_store(store: Store, old: PathBuf) -> Memory {
+        Memory { store: Arc::new(store), old, snapshot: Mutex::new(String::new()), in_prompt: Mutex::new(Vec::new()) }
+    }
+
+    fn write_snapshot(&self, facts: &[String]) {
+        *self.snapshot.lock().unwrap() =
+            if facts.is_empty() { String::new() } else { format!("\n\nWhat you remember:\n{}", facts.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n")) };
+    }
+
+    /// Takes out of the snapshot what has been forgotten since it was taken (in the /memory window), so the model stops
+    /// "remembering" a fact the user just removed. What was added still waits for the next session, as before. True
+    /// when something went, so the prompt is worth building again.
+    fn drop_forgotten(&self) -> bool {
+        let now: std::collections::HashSet<String> = self.store.list().unwrap_or_default().into_iter().map(|f| f.text).collect();
+        let mut held = self.in_prompt.lock().unwrap();
+        let before = held.len();
+        held.retain(|f| now.contains(f));
+        if held.len() == before {
+            return false;
+        }
+        let kept = held.clone();
+        drop(held);
+        self.write_snapshot(&kept);
+        true
     }
 
     /// Moves facts from `~/.bla/memory` into the shared memory, once.
@@ -386,16 +414,21 @@ impl Memory {
             if size > PROMPT_LIMIT {
                 break;
             }
-            lines.push(format!("- {}", f.text));
+            lines.push(f.text.clone());
         }
         lines.reverse();
-        *self.snapshot.lock().unwrap() = if lines.is_empty() { String::new() } else { format!("\n\nWhat you remember:\n{}", lines.join("\n")) };
+        *self.in_prompt.lock().unwrap() = lines.clone();
+        self.write_snapshot(&lines);
     }
 }
 
 impl Plugin for Memory {
     fn name(&self) -> &str {
         "memory"
+    }
+    /// After the /memory window: "changed" when a forgotten fact left the prompt's snapshot.
+    fn command_now(&self, name: &str, _args: &str) -> Option<Result<String, String>> {
+        (name == "memory-forgotten").then(|| Ok(if self.drop_forgotten() { "changed".to_string() } else { "same".to_string() }))
     }
     fn description(&self) -> &str {
         "the long-term memory shared with the Blablador apps, frozen into each session's prompt"
@@ -404,13 +437,13 @@ impl Plugin for Memory {
         // An agent whose profile only reads still knows what is remembered — the prompt below carries it — but
         // it is not given the tool that changes it. What is remembered reaches every later session, and an agent
         // reading web pages and command output is the last thing that should be able to add to it.
-        if !crate::profile::may_write_memory() {
+        if !crate::agent_type::may_write_memory() {
             return vec![Arc::new(SearchChats)];
         }
         vec![Arc::new(MemoryTool { store: self.store.clone() }), Arc::new(SearchChats)]
     }
     fn commands(&self) -> Vec<CommandSpec> {
-        vec![CommandSpec { name: "memory".into(), help: "show what Blablador remembers; /memory forget all deletes it all".into() }]
+        vec![CommandSpec { name: "memory".into(), help: "what Blablador remembers, in a window: k forgets one, or all".into() }]
     }
     fn session_start(&self, _session: &Session) {
         self.import_old();
@@ -427,17 +460,8 @@ impl Plugin for Memory {
         if name != "memory" {
             return None;
         }
-        // Forgetting everything the apps learned about the user: the same promise the apps' "Forget everything"
-        // makes, for the half of it bla can reach (the chats are the apps' own).
-        if args.trim() == "forget" || args.trim() == "forget all" {
-            return Some(match self.store.forget_all() {
-                Ok(()) => {
-                    self.reload();
-                    Ok(CommandResult::Output(format!("Forgotten: every memory is gone from {}. The chats themselves are deleted in the apps, in Settings.", self.store.place())))
-                }
-                Err(e) => Err(e),
-            });
-        }
+        // In the chat /memory is a window where k forgets one, or all; this listing is for scripts (`bla -y /memory`).
+        let _ = args;
         Some(self.store.list().map(|facts| {
             let mut out = format!("Shared with {}:\n", self.store.place());
             if facts.is_empty() {
@@ -445,7 +469,7 @@ impl Plugin for Memory {
             }
             out.push_str(&facts.iter().enumerate().map(|(i, f)| format!("  {}. {}", i + 1, f.text)).collect::<Vec<_>>().join("\n"));
             if !facts.is_empty() {
-                out.push_str("\n\n/memory forget all deletes every one of them, in the apps too.");
+                out.push_str("\n\nIn a chat, /memory opens them in a window, where k forgets one, or all of them (in the apps too).");
             }
             CommandResult::Output(out.trim_end().to_string())
         }))
@@ -455,6 +479,27 @@ impl Plugin for Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Forgetting in the /memory window takes the fact out of this session's prompt too; a fact added meanwhile still waits
+    /// for the next session. A throwaway store: never the user's own memory.
+    #[test]
+    fn a_fact_forgotten_mid_session_leaves_the_prompt() {
+        let dir = std::env::temp_dir().join(format!("bla-mem-{}", crate::util::random_hex(8)));
+        let memory = Memory::with_store(Store::Files { dir: dir.clone(), keyring: false }, dir.join("old"));
+        memory.store.add("Name: Alex").unwrap();
+        memory.store.add("Likes Rust").unwrap();
+        memory.reload();
+        assert!(memory.snapshot.lock().unwrap().contains("Name: Alex"));
+        assert!(!memory.drop_forgotten(), "nothing forgotten, nothing to rebuild");
+        let alex = memory.store.list().unwrap().into_iter().find(|f| f.text == "Name: Alex").unwrap();
+        memory.store.remove(&alex.id).unwrap();
+        memory.store.add("Uses vim").unwrap();
+        assert!(memory.drop_forgotten());
+        let snap = memory.snapshot.lock().unwrap().clone();
+        assert!(!snap.contains("Alex") && snap.contains("Likes Rust"), "{snap}");
+        assert!(!snap.contains("vim"), "an addition waits for the next session, as before");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn shared_files_round_trip() {

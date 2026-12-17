@@ -431,10 +431,90 @@ impl Plugin for CoreTools {
             Arc::new(Bash),
             Arc::new(Output),
             Arc::new(Kill),
+            Arc::new(JobStatus),
             Arc::new(super::search::Glob),
             Arc::new(super::search::Grep),
         ]
     }
+}
+
+/// What you can see in /jobs, the model can read: everything this conversation has running or finished, and the progress
+/// of one — an agent's last steps, a team's plan and board, an audit's findings so far. Results still come by themselves.
+struct JobStatus;
+
+impl Tool for JobStatus {
+    fn name(&self) -> &str {
+        "job_status"
+    }
+    fn description(&self) -> &str {
+        "This conversation's background work. With no id: every job and agent, running or finished — commands, timers, \
+         agents, teams, audits — with its id, kind and state. With an id (a job number, or an agent's id or name from \
+         list_agents): its progress — an agent's last steps, a team's plan (each unit and its state) and latest board \
+         posts, an audit's phase and findings so far, a command's last lines. Everything reports back by itself as a \
+         message when it is done: read this to decide something or when the user asks, never in a loop to wait. \
+         bash_kill with a job number stops any of them."
+    }
+    fn parameters(&self) -> Value {
+        json!({"type": "object", "properties": {"id": {"type": "string", "description": "A job number, or an agent's id or name; leave out for the list"}}})
+    }
+    fn kind(&self, _: &Value) -> Kind {
+        Kind::Read
+    }
+    fn run(&self, args: &Value, _: &ToolCtx) -> ToolOutput {
+        let wanted = args["id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from).or_else(|| args["id"].as_u64().map(|n| n.to_string()));
+        match wanted {
+            None => ToolOutput::ok(job_list()),
+            Some(id) => match job_progress(&id) {
+                Ok(text) => ToolOutput::ok(text),
+                Err(e) => ToolOutput::err(e),
+            },
+        }
+    }
+}
+
+/// Every job of this process and every agent of this conversation, one line each.
+fn job_list() -> String {
+    let me = crate::registry::self_id().unwrap_or_default();
+    let mut lines = Vec::new();
+    let jobs = jobs::table().all();
+    for j in &jobs {
+        let state = if j.running { "running" } else { "finished" };
+        lines.push(format!("job {}  {}  {state}  {}s  {}  ({})", j.id, j.sort.label(), j.seconds, util::clip(&j.name, 60), util::clip(&j.status, 80)));
+    }
+    // Agents that are not a job of this process: a team's members, and agents idle between messages.
+    for a in crate::registry::mine() {
+        if a.id == me || jobs.iter().any(|j| j.agent.as_deref() == Some(a.id.as_str())) {
+            continue;
+        }
+        let name = if a.name.trim().is_empty() { a.kind.label().to_string() } else { a.name.clone() };
+        lines.push(format!("agent {}  @{name}  {}  {}  {}", a.id, a.kind.label(), a.state.label(), util::clip(&a.doing, 80)));
+    }
+    if lines.is_empty() {
+        "Nothing is running or has run in this conversation.".into()
+    } else {
+        lines.join("\n")
+    }
+}
+
+/// One job's or agent's progress, by what it is.
+fn job_progress(id: &str) -> Result<String, String> {
+    if let Some(n) = id.trim_start_matches('#').parse::<usize>().ok() {
+        let j = jobs::table().all().into_iter().find(|j| j.id == n).ok_or(format!("There is no job {n}; job_status with no id lists them."))?;
+        let head = format!("job {}  {}  {}  {}s  {}", j.id, j.sort.label(), if j.running { "running" } else { "finished" }, j.seconds, j.name);
+        let body = match j.sort {
+            jobs::Sort::Agent => j.agent.as_deref().map(|a| crate::registry::steps_of(a, 30)).unwrap_or_default(),
+            jobs::Sort::Audit => crate::audit::progress_of_mine().or_else(|| jobs::table().peek(n, 30)).unwrap_or_default(),
+            // A team's is its plan and the latest of its board; a command's and a timer's, what it printed.
+            _ => jobs::table().peek(n, if j.sort == jobs::Sort::Team { 80 } else { 30 }).unwrap_or_default(),
+        };
+        return Ok(format!("{head}\n{body}"));
+    }
+    let name = id.trim_start_matches('@');
+    let a = crate::registry::mine()
+        .into_iter()
+        .find(|a| a.id == name || a.name == name)
+        .ok_or(format!("No job or agent of this conversation is called {id}; job_status with no id lists them."))?;
+    Ok(format!("agent {}  @{}  {}  {}\n{}", a.id, a.name, a.kind.label(), a.state.label(), crate::registry::steps_of(&a.id, 30)))
 }
 
 /// A background job's id, however the model spelled it.
@@ -500,6 +580,41 @@ impl Tool for Kill {
 
 #[cfg(test)]
 mod tests {
+    /// job_status lists what this conversation has running and reads one: a job's last lines, and an agent's steps with a
+    /// streamed reply joined into one; an id that is nothing here is an error, not an empty answer.
+    #[test]
+    fn job_status_lists_and_reads_background_work() {
+        let id = crate::jobs::table().start_work("print-twice", "two lines", None, crate::jobs::Sort::Shell, |_, say| {
+            say("line one\n");
+            say("line two\n");
+            "done".into()
+        });
+        for _ in 0..100 {
+            if crate::jobs::table().peek(id, 5).is_some_and(|t| t.contains("line two")) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let cwd = std::env::temp_dir();
+        let ctx = ToolCtx { cwd: &cwd, cancel: &cancel };
+        let list = JobStatus.run(&json!({}), &ctx);
+        assert!(list.content.contains(&format!("job {id}")) && list.content.contains("print-twice"), "{}", list.content);
+        let one = JobStatus.run(&json!({"id": id.to_string()}), &ctx);
+        assert!(one.content.contains("line one") && one.content.contains("line two"), "{}", one.content);
+        assert!(JobStatus.run(&json!({"id": "nobody-here"}), &ctx).is_error);
+        // An agent's log, read as steps.
+        let agent = format!("steps-{}", crate::util::random_hex(6));
+        std::fs::create_dir_all(crate::registry::agent_dir(&agent)).unwrap();
+        std::fs::write(
+            crate::registry::log_of(&agent),
+            "{\"type\":\"wake\",\"prompt\":\"check the parser\"}\n{\"type\":\"text\",\"text\":\"Looking \"}\n{\"type\":\"text\",\"text\":\"now.\"}\n{\"type\":\"tool_start\",\"name\":\"grep\",\"summary\":\"parse\"}\n",
+        )
+        .unwrap();
+        assert_eq!(crate::registry::steps_of(&agent, 10), "asked: check the parser\nsaid: Looking now.\ntool: grep parse");
+        let _ = std::fs::remove_dir_all(crate::registry::agent_dir(&agent));
+    }
+
     use super::*;
     use std::sync::atomic::AtomicBool;
 

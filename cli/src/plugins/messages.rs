@@ -205,20 +205,12 @@ impl Tool for Send {
         // agent that is not on a board had no way to be told anything at the same time as its siblings — and
         // "stop what you are doing" is exactly the thing you need to say to all of them at once.
         if to.trim().eq_ignore_ascii_case("all") || to.trim() == "*" {
-            // Swarm members are left out: they are woken by their board, not by a mailbox, so `swarm_post` to
-            // `@all` is the broadcast that reaches them and this one would only pile up unread.
-            let all = crate::registry::mine();
-            let members = all.iter().filter(|a| a.id != me && a.state.live() && a.kind == crate::registry::Kind::Member).count();
-            let everyone: Vec<crate::registry::Agent> = all
-                .into_iter()
-                .filter(|a| a.id != me && a.state.live() && a.kind != crate::registry::Kind::Member)
-                .collect();
+            // A team's agents are included: they read their mailbox between steps like any agent. A team's own
+            // broadcast is board_post to @all, which also leaves it on the record the team reads.
+            let everyone: Vec<crate::registry::Agent> =
+                crate::registry::mine().into_iter().filter(|a| a.id != me && a.state.live()).collect();
             if everyone.is_empty() {
-                return ToolOutput::err(if members > 0 {
-                    "Everything running here is a swarm member. swarm_post to @all is the broadcast that reaches them."
-                } else {
-                    "Nothing is running for this conversation, so there is nobody to tell."
-                });
+                return ToolOutput::err("Nothing is running for this conversation, so there is nobody to tell.");
             }
             let mut sent = Vec::new();
             let mut failed = Vec::new();
@@ -239,15 +231,13 @@ impl Tool for Send {
         if let Err(why) = crate::registry::may_message(&me, &target, &crate::registry::all()) {
             return ToolOutput::err(why);
         }
-        // A swarm member sleeps on its board and wakes when a post mentions it — nothing watches its mailbox.
-        // A message left there would have waited until the board happened to wake it for some other reason, and
-        // for ever if the swarm finished first, while this said it had been delivered.
-        if target.kind == crate::registry::Kind::Member && target.state.live() {
-            let called = if target.name.is_empty() { target.id.clone() } else { target.name.clone() };
-            return ToolOutput::err(format!(
-                "@{called} is a swarm member: it is woken by the board, not by its mailbox. Use swarm_post to @{called} \
-                 (or /swarm tell {called} TEXT), which is what reaches it."
-            ));
+        // A team's agent reads its mailbox between steps, as every agent does: a message to one is delivered, not
+        // refused. Its team's planner is the exception only in who reads it — the team's own process, which wakes it.
+        if let Some(said) = crate::team::message_member(&target, &me, &my_name, text) {
+            return match said {
+                Ok(t) => ToolOutput::ok(t),
+                Err(e) => ToolOutput::err(e),
+            };
         }
         if let Err(e) = crate::registry::send(&target.id, &me, &my_name, text) {
             return ToolOutput::err(e);
@@ -258,7 +248,7 @@ impl Tool for Send {
         }
         // An agent that has finished reads nothing, so it is started again to answer. Another conversation
         // is left to find its own mail when someone opens it.
-        if target.kind != crate::registry::Kind::Session && target.parent.is_some() {
+        if target.kind != crate::registry::Kind::Session && target.kind != crate::registry::Kind::Member && target.parent.is_some() {
             return match wake(&target, text, ctx.cwd) {
                 Ok(said) => ToolOutput::ok(said),
                 Err(why) => ToolOutput::err(format!("Could not start @{called} again: {why}")),
@@ -325,12 +315,29 @@ impl Tool for Read {
 /// It runs in the background, like every agent, and its answer comes back as a message. It is started under
 /// the profile it had, so being written to grants it nothing it did not already have.
 fn wake(agent: &crate::registry::Agent, said: &str, cwd: &std::path::Path) -> Result<String, String> {
+    // `wakeable` is the whole rule — a conversation, a parent, not retired — asked here as well as by the
+    // callers, because starting a retired agent again is the one thing retirement exists to prevent.
+    if !agent.wakeable() {
+        return Err(if agent.state == crate::registry::State::Retired {
+            "It is retired, so it cannot be started again.".into()
+        } else {
+            "It never got as far as having a conversation, so there is nothing to carry on.".into()
+        });
+    }
     let session = agent.session.clone().ok_or("It never got as far as having a conversation, so there is nothing to carry on.")?;
     // What it is being handed is already in its mailbox, because sending put it there. Marked as read before
     // it starts, or it reads the same words a second time out of the box and answers itself twice.
     let (_, waiting) = crate::registry::inbox(&agent.id, crate::registry::marked(&agent.id));
     crate::registry::mark(&agent.id, waiting);
-    let profile = crate::profile::by_name(&agent.profile).ok_or("Nothing records what it was allowed to do, so it cannot be started again safely.")?;
+    // `name@plan`: it ran in plan mode (its parent was in plan mode), and comes back in it.
+    let (type_name, plan) = match agent.profile.split_once('@') {
+        Some((name, "plan")) => (name, true),
+        _ => (agent.profile.as_str(), false),
+    };
+    let mut profile = crate::agent_type::find_here(if type_name == "member" { "worker" } else { type_name }, cwd).ok_or("Nothing records what it was allowed to do, so it cannot be started again safely.")?;
+    if plan {
+        profile.mode = "plan".into();
+    }
     let handle = Arc::new(std::sync::Mutex::new(crate::registry::Handle::start(
         &agent.id,
         agent.kind,
@@ -338,7 +345,7 @@ fn wake(agent: &crate::registry::Agent, said: &str, cwd: &std::path::Path) -> Re
         &agent.name,
         &agent.model,
     )));
-    handle.lock().unwrap().under(profile.name);
+    handle.lock().unwrap().under(&profile.name);
     handle.lock().unwrap().state(crate::registry::State::Working);
     let (model, cwd, told) = (agent.model.clone(), cwd.to_path_buf(), said.to_string());
     let (id, called) = (agent.id.clone(), if agent.name.is_empty() { agent.id.clone() } else { agent.name.clone() });
@@ -407,6 +414,10 @@ impl Plugin for Messages {
                 let me = crate::registry::self_id().unwrap_or_else(|| "someone".into());
                 crate::registry::may_message(&me, &target, &crate::registry::all())?;
                 let my_name = crate::registry::find(&me).map(|a| a.name).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "a bla session".into());
+                // A team's agent: delivered, recorded on its board, and never started again like a helper would be.
+                if let Some(said) = crate::team::message_member(&target, &me, &my_name, text) {
+                    return said;
+                }
                 crate::registry::send(&target.id, &me, &my_name, text)?;
                 let called = if target.name.is_empty() { target.kind.label() } else { &target.name };
                 if target.state.live() {
@@ -415,7 +426,7 @@ impl Plugin for Messages {
                 // Not running, so nobody would ever read it. An agent of this conversation's own is started
                 // again to answer; a conversation is left alone, because starting someone else's terminal
                 // for them is not a thing a message should do.
-                if target.kind != crate::registry::Kind::Session && target.parent.is_some() {
+                if target.kind != crate::registry::Kind::Session && target.kind != crate::registry::Kind::Member && target.parent.is_some() {
                     return wake(&target, text, &std::env::current_dir().unwrap_or_else(|_| ".".into()));
                 }
                 Ok(format!("Left for @{called}, which is not running. It will see it when it is started again."))
@@ -588,6 +599,13 @@ mod tests {
         assert_eq!(fresh.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["second"]);
         crate::registry::mark(&id, next);
 
+        // A mark an older bla left with no line ending, then a restart: the next mark must not join it into a
+        // number past the end of the mailbox, which sent every later run back to the first message.
+        std::fs::write(crate::registry::agent_dir(&id).join("inbox.read"), next.to_string()).unwrap();
+        crate::registry::mark(&id, next);
+        let (after_restart, _) = crate::registry::inbox(&id, crate::registry::marked(&id));
+        assert!(after_restart.is_empty(), "nothing old comes back after a restart: {after_restart:?}");
+
         // And the whole mailbox is still there for anyone who asks for it outright.
         assert_eq!(crate::registry::inbox(&id, 0).0.len(), 2);
         // The mark never goes backwards, so two readers cannot make one message arrive twice.
@@ -625,6 +643,28 @@ mod tests {
         let refused = may_message("worker-a", &their_worker, &agents).expect_err("must be refused");
         assert!(refused.contains("chat-b"), "it says who to write to instead: {refused}");
         assert!(may_message(&mine, &their_worker, &agents).is_err(), "nor from another conversation itself");
+    }
+
+    /// A retired agent's record stays to be read, but nothing may be sent to it, from inside its tree or out:
+    /// nobody reads its mailbox and it may not be started again, so a message hung waiting for an answer.
+    #[test]
+    fn nothing_can_be_sent_to_a_retired_agent() {
+        use crate::registry::{may_message, Agent, Kind as K};
+        let mine = "chat-r".to_string();
+        let mut chat = Agent::new(&mine, K::Session, None, "my chat", "m");
+        chat.root = Some(mine.clone());
+        let mut worker = Agent::new("worker-r", K::Task, Some(&mine), "fixer", "m");
+        worker.root = Some(mine.clone());
+        worker.session = Some("worker-r".into());
+        let agents = vec![chat, worker.clone()];
+        assert!(may_message(&mine, &worker, &agents).is_ok(), "reachable while it is not retired");
+        assert!(worker.wakeable());
+
+        worker.state = State::Retired;
+        let refused = may_message(&mine, &worker, &agents).expect_err("a retired agent is not reachable");
+        assert!(refused.contains("@fixer is retired"), "it says why: {refused}");
+        assert!(!worker.wakeable(), "and it is never started again to read it");
+        assert!(wake(&worker, "hello", std::path::Path::new(".")).is_err(), "not even when asked directly");
     }
 
     /// A name is what a person uses; an id is exact. Both have to work, and a running one wins a shared name.

@@ -6,6 +6,7 @@ mod audit;
 mod config;
 mod context;
 mod decide;
+mod engine;
 mod handoff;
 mod http;
 
@@ -21,7 +22,6 @@ mod session;
 mod speed;
 mod telegram;
 mod telegram_setup;
-mod swarm_view;
 mod tui;
 mod ui;
 mod update;
@@ -34,11 +34,14 @@ mod stats;
 mod panel;
 mod registry;
 mod pace;
-mod profile;
+mod agent_type;
+mod team;
 mod events;
 mod recipe;
 mod child;
 mod jobs;
+mod packages;
+mod work;
 
 use agent::Agent;
 use config::Settings;
@@ -53,7 +56,8 @@ use ui::Ui;
 use util::Style;
 
 const USAGE: &str = "Usage: bla [options] [question…]
-       bla login | logout | sessions | plugins | trust | update | swarm [ID]
+       bla login | logout | sessions | plugins | trust | update
+       bla plugins install SOURCE | uninstall NAME | update NAME   (a GitHub owner/repo, a git URL or a folder)
        bla audit [PATH] [options]   a security audit by several models (bla audit --help)
        bla telegram [setup|--from-hermes|status|start|stop|off|give-back]
        bla serve --telegram [--telegram-allow ID]… [--telegram-groups]
@@ -186,7 +190,7 @@ fn fail(message: &str) -> ! {
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     // The old Swift bla was started with --cli; accept and ignore it.
-    let argv: Vec<String> = argv.into_iter().filter(|a| a != "--cli").collect();
+    let mut argv: Vec<String> = argv.into_iter().filter(|a| a != "--cli").collect();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let cwd = cwd.canonicalize().unwrap_or(cwd);
 
@@ -202,6 +206,67 @@ fn main() {
         return;
     }
 
+    // A team's own process, which bla starts itself. Named so nobody types it: `bla team` is an ordinary word.
+    if argv.first().is_some_and(|a| a == team::PROCESS_ARG) {
+        match team::main(&argv[1..]) {
+            Ok(()) => return,
+            Err(text) => fail(&text),
+        }
+    }
+
+    // `bla audit PATH` in a terminal is `/audit PATH` typed in a new chat: the audit runs as a job there, shown as it
+    // goes and stopped with the chat. The flags (`--json`, `--resume ID`, `--roster`, `--help`) are the machine
+    // interface the apps use: those, and a run with no terminal, go straight to the audit as before.
+    if argv.first().is_some_and(|a| a == "audit") {
+        let machine = argv[1..].iter().any(|a| matches!(a.as_str(), "--json" | "--resume" | "--roster" | "-h" | "--help"));
+        if !machine && std::io::IsTerminal::is_terminal(&std::io::stdout()) && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            *FIRST_INPUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("/{}", argv.join(" ")));
+            argv.clear();
+        }
+    }
+    // `bla swarm TASK` is `/swarm TASK` typed in a new chat — the rule for every command that is also a chat command. The old
+    // `bla swarm` window and its `list` are gone; asked of the model as the question "swarm", it meant nothing.
+    if argv.first().is_some_and(|a| a == "swarm") {
+        argv[0] = "/swarm".into();
+        if std::io::IsTerminal::is_terminal(&std::io::stdout()) && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            *FIRST_INPUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(argv.join(" "));
+            argv.clear();
+        }
+    }
+    // `bla plugins install|uninstall|update …` is the same command typed in a new chat, where it is shown and asked
+    // about. With `--yes`, for a script that means it, or with no terminal, it is done here without asking.
+    if argv.first().is_some_and(|a| a == "plugins") && argv.get(1).is_some_and(|w| matches!(w.as_str(), "install" | "uninstall" | "update")) {
+        let yes = argv.iter().any(|a| a == "--yes" || a == "-y");
+        let words: Vec<&str> = argv[1..].iter().map(String::as_str).filter(|a| *a != "--yes" && *a != "-y").collect();
+        let terminal = std::io::IsTerminal::is_terminal(&std::io::stdout()) && std::io::IsTerminal::is_terminal(&std::io::stdin());
+        if terminal && !yes {
+            *FIRST_INPUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("/plugins {}", words.join(" ")));
+            argv.clear();
+        } else if !yes {
+            fail("bla plugins install asks first: run it in a terminal, or add --yes to install without asking.");
+        } else {
+            let what = words.get(1).copied().unwrap_or_default();
+            let result = match words[0] {
+                "install" => packages::fetch(what, &cwd).and_then(|f| {
+                    println!("{} adds:\n  {}", f.name, f.contents.join("\n  "));
+                    packages::install(f)
+                }),
+                "uninstall" => packages::uninstall(what),
+                _ => packages::check_update(what).and_then(|u| match u {
+                    None => Ok("Already up to date.".to_string()),
+                    Some(u) => {
+                        println!("{}", u.question());
+                        u.apply()
+                    }
+                }),
+            };
+            match result {
+                Ok(said) => println!("{said}"),
+                Err(e) => fail(&e),
+            }
+            return;
+        }
+    }
     // A security audit by several models, with options of its own.
     if argv.first().is_some_and(|a| a == "audit") {
         match audit::main(&argv[1..], &cwd) {
@@ -217,19 +282,6 @@ fn main() {
     // `bla telegram`: the bot, its owner and the background service in one go.
     if argv.first().is_some_and(|a| a == "telegram") {
         if let Err(e) = telegram_setup::run(&argv[1..]) {
-            fail(&e);
-        }
-        return;
-    }
-
-    // The members of the newest swarm (or the one named) side by side, in a terminal of its own.
-    if argv.first().is_some_and(|a| a == "swarm") && argv.len() <= 2 {
-        match argv.get(1).map(String::as_str) {
-            Some("list" | "ls") => return println!("{}", swarm_view::list()),
-            Some("clear") => return println!("{}", swarm_view::clear()),
-            _ => {}
-        }
-        if let Err(e) = swarm_view::run(argv.get(1).map(String::as_str)) {
             fail(&e);
         }
         return;
@@ -341,7 +393,7 @@ fn main() {
         disabled.extend(
             [
                 "core-tools", "skills", "memory", "checkpoints", "blablador", "mcp", "web", "swarm", "processes", "messages", "timer", "artifacts",
-                "ask", "plan", "proof", "hermes",
+                "ask", "plan", "lean",
             ]
             .map(String::from),
         );
@@ -443,8 +495,11 @@ fn main() {
     agent.interactive = chat;
     agent.yes = args.yes;
     agent.instructions = args.system.clone();
+    agent.name_model = settings.model_in_prompt;
 
-    // Ctrl-C stops the current answer; twice within a second quits.
+    // Ctrl-C stops the current answer; twice within a second quits. A hang-up or a terminate — the terminal window
+    // closing, a `kill` — arrives here too, so bla stops what it started instead of dying with its background shell jobs
+    // still running in process groups of their own, where the terminal's hang-up never reaches them.
     let cancel = agent.cancel.clone();
     let busy = Arc::new(AtomicBool::new(false));
     let last = Arc::new(AtomicU64::new(0));
@@ -453,7 +508,17 @@ fn main() {
         let _ = ctrlc::set_handler(move || {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
             if !busy.load(Ordering::Relaxed) || now.saturating_sub(last.swap(now, Ordering::Relaxed)) < 1000 {
-                eprintln!();
+                // Not `eprintln!`: after a hang-up the terminal is gone, and a failed print panics — which with
+                // `panic = "abort"` ended bla right here, before anything it started had been stopped.
+                {
+                    use std::io::Write;
+                    let _ = writeln!(std::io::stderr());
+                }
+                // Nothing here can ask whether background jobs should keep running, so they stop with bla rather
+                // than carrying on unseen — teams included.
+                team::kill_mine();
+                jobs::table().kill_all();
+                registry::retire_tree();
                 std::process::exit(130);
             }
             cancel.store(true, Ordering::Relaxed);
@@ -483,7 +548,8 @@ fn main() {
         }
         // `bla "/proof …"` (or the apps running bla): a plugin's command, as in a chat. Its text is the answer, its
         // prompt the question.
-        plugins::proof::set_json_progress(args.json);
+        plugins::lean::set_json_progress(args.json);
+        util::set_json(args.json);
         let mut question = question;
         // What the user actually asked, kept before a command replaces it with a briefing.
         let asked = question.clone();
@@ -494,11 +560,15 @@ fn main() {
                 Some(Ok(CommandResult::Output(text))) => {
                     ui.text(&text);
                     ui.end_reply();
+                    wait_for_teams(ui.as_mut());
                     agent.finish();
                     jobs::table().kill_all();
                     return;
                 }
-                Some(Ok(CommandResult::Prompt(prompt))) => question = prompt,
+                Some(Ok(CommandResult::Prompt(prompt))) => {
+                    name_by_command(&mut agent, &name, &rest);
+                    question = prompt
+                }
                 Some(Err(e)) => {
                     ui.error(&e);
                     agent.finish();
@@ -515,6 +585,7 @@ fn main() {
             me.lock().unwrap().name_from(&asked);
         }
         let result = agent.turn(&question, ui.as_mut());
+        wait_for_teams(ui.as_mut());
         agent.finish();
         jobs::table().kill_all();
         registry::retire_tree();
@@ -522,6 +593,27 @@ fn main() {
             ui.error(&e);
             std::process::exit(1);
         }
+    }
+}
+
+/// A one-shot `bla "/swarm …"` stays until the teams it started are done, then prints what they sent back. Exit means
+/// exit: a team stops with the bla that started it, so returning at once would have stopped it before it began. Ctrl-C
+/// ends bla, and the team with it.
+fn wait_for_teams(ui: &mut dyn Ui) {
+    let Some(me) = registry::self_id() else { return };
+    if team::running_owned_by(&me).is_empty() {
+        return;
+    }
+    while !team::running_owned_by(&me).is_empty() {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    // The summary comes to this conversation's mailbox; a moment for the last line to land.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let (said, next) = registry::inbox(&me, registry::marked(&me));
+    registry::mark(&me, next);
+    for message in said {
+        ui.text(&message.text);
+        ui.end_reply();
     }
 }
 
@@ -692,16 +784,6 @@ fn list_sessions() {
     }
 }
 
-fn sessions_text() -> String {
-    let mut text = Session::list().into_iter().take(30).map(|s| format!("{}  {:<12} {}  {}", s.id, ago(s.modified), s.title, s.cwd)).collect::<Vec<_>>().join("\n");
-    let app = app_chats::list();
-    if !app.is_empty() {
-        text += "\n\nIn the Blablador app (/resume app:…):\n";
-        text += &app.into_iter().take(30).map(|(id, title, _)| format!("{id}  {title}")).collect::<Vec<_>>().join("\n");
-    }
-    text
-}
-
 fn list_plugins(cwd: &std::path::Path) {
     let style = Style::stdout();
     let settings = Settings::load(cwd).unwrap_or_default();
@@ -714,7 +796,7 @@ fn list_plugins(cwd: &std::path::Path) {
     }
     let mut dirs = vec![util::bla_home().join("plugins")];
     if settings.project_trusted {
-        dirs.push(config::project_root(cwd).join(".bla").join("plugins"));
+        dirs.push(config::config_root(cwd).join(".bla").join("plugins"));
     }
     for dir in dirs {
         for (name, description, command, _) in plugins::external::manifests(&dir) {
@@ -765,21 +847,113 @@ fn serve(agent: &mut Agent, settings: &Settings, args: &Args) -> Result<(), Stri
     )
 }
 
-/// Splits `/model ID [EFFORT]`, where the id may itself contain spaces — Blablador's own names do, such as
-/// "01 - GPT-OSS-120b - an open model released by OpenAI in August 2025". Only a trailing word that really
-/// is an effort is taken as one; anything else belongs to the name, so picking such a model from `/model`
-/// no longer complains about the effort and no longer saves the first word as the whole id.
-fn model_and_effort(args: &str) -> (&str, Option<&str>) {
-    let args = args.trim();
-    match args.rsplit_once(char::is_whitespace) {
-        Some((name, last)) if EFFORTS.contains(&last) && !name.trim().is_empty() => (name.trim(), Some(last)),
-        _ => (args, None),
+/// The /plugins window, open on the tab of the command that asked for it, until it is closed. Enter on an item turns it
+/// on or off; the page opens again on the same item, saying what changed.
+fn open_plugins(agent: &Agent, screen: &mut tui::Screen, command: &str) {
+    use crate::ui::Ui;
+    let tab = match command {
+        "skills" => "Skills and recipes",
+        "agents" => "Agent types",
+        "mcp" => "MCP servers",
+        _ => "Packages",
+    };
+    let mut at: Option<String> = None;
+    let mut said = String::new();
+    loop {
+        // Read again each time, so what was just turned off shows as off.
+        let settings = Settings::load(&agent.session.cwd).unwrap_or_default();
+        let mut page = panel::plugins_page(agent, &settings).at(tab);
+        if let Some(id) = &at {
+            page = page.showing(id);
+        }
+        if !said.is_empty() {
+            page.notice = std::mem::take(&mut said);
+        }
+        let Some(picked) = screen.session_dialog(picker::Dialog::panel(page)) else { break };
+        let Some((kind, name)) = picked.split_once(':') else { break };
+        let list = match kind {
+            "package" => "packages.disabled",
+            "plugin" => "plugins.disabled",
+            "skill" => "skills.disabled",
+            "agent-type" => "agentTypes.disabled",
+            "mcp" => "mcpServers.disabled",
+            _ => {
+                said = format!("{name} is built in and cannot be turned off here.");
+                at = Some(picked.clone());
+                continue;
+            }
+        };
+        match Settings::toggle_off(list, name) {
+            Ok(off) => said = format!("{name} is {} for new chats.", if off { "off" } else { "on" }),
+            Err(e) => screen.error(&e),
+        }
+        at = Some(picked.clone());
     }
+}
+
+/// Typed on the command line, to be the chat's first input: `bla audit PATH` is `/audit PATH` in a new chat.
+static FIRST_INPUT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// This session's tokens sent and received so far, from the ledger /usage reads, so the line under the box and /usage
+/// agree, and a resumed conversation does not start again from 0.
+fn session_totals(session: &str) -> (u64, u64) {
+    let stats = stats::load();
+    let mine = stats.requests.iter().filter(|r| r.session == session);
+    mine.fold((0, 0), |(i, o), r| (i + r.input, o + r.output))
+}
+
+/// A chat begun with a command is called by what was typed, not by the briefing the command made of it ("Use swarm:").
+fn name_by_command(agent: &mut Agent, name: &str, args: &str) {
+    if agent.session.messages.is_empty() && agent.session.app_title.is_none() {
+        agent.session.app_title = Some(format!("/{name} {args}").trim().to_string());
+    }
+}
+
+/// What the input box's top edge calls this conversation: its name, or nothing while it has none — a session id says
+/// nothing anyone would recognise.
+fn shown_title(agent: &Agent) -> String {
+    let title = agent.session.title();
+    if title == agent.session.id { String::new() } else { title }
+}
+
+/// Takes up another conversation in this window: `/resume`.
+fn resume_into(agent: &mut Agent, screen: &mut tui::Screen, id: &str) {
+    use crate::ui::Ui;
+    let args = id;
+    match if args.starts_with("app:") { app_chats::open(args, &agent.session.cwd, &agent.model) } else { Session::open(args) } {
+        // Another folder has its own settings, trust and plugins: start bla there instead.
+        Ok(s) if s.cwd != agent.session.cwd => screen.error(&format!("That session is in {}; run bla -r {args} there.", s.cwd.display())),
+        Ok(s) => {
+            let n = s.messages.len();
+            agent.switch(s);
+            screen.clear();
+            replay(screen, agent);
+            screen.set_session(&shown_title(agent));
+            let (sent, got) = session_totals(&agent.session.id);
+            screen.set_usage(sent, got);
+            screen.notice(&format!("Resumed {} ({n} messages).", agent.session.title()));
+        }
+        Err(e) => screen.error(&e),
+    }
+}
+
+/// The endpoint's models, kept for half a minute: `/model WORDS` decides whether WORDS is a name and then shows the
+/// picker, and that is one request, not two.
+fn listed_models(agent: &Agent) -> Result<Vec<(String, Option<u64>)>, String> {
+    static KEPT: std::sync::Mutex<Option<(std::time::Instant, Vec<(String, Option<u64>)>)>> = std::sync::Mutex::new(None);
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, list)) = kept.as_ref() {
+        if at.elapsed() < std::time::Duration::from_secs(30) {
+            return Ok(list.clone());
+        }
+    }
+    let list = agent.provider.models_with_context()?;
+    *kept = Some((std::time::Instant::now(), list.clone()));
+    Ok(list)
 }
 
 const CHAT_HELP: &str = "/help         this list
 /new          start a new session
-/sessions     recent sessions
 /resume [ID|WORDS]  pick or resume a conversation
 /rename [NAME]  name this session (--reset restores the automatic title)
 /status       session, model, context and what has been used
@@ -790,14 +964,13 @@ const CHAT_HELP: &str = "/help         this list
 /stats        requests and tokens over time, by model
 /jobs         agents and background jobs: what is running, what it spent, and what it did
 /login        give or change the API key
-/model [ID [EFFORT]]  list the provider's models, or switch (shows its context size)
-/models       list the models
+/model [WORDS]  pick the model from a list (WORDS narrows it)
 /decide [SITUATION]  ask the decision model (alias-clef) a few questions, step by step
 /effort [LEVEL]  choose the thinking effort (off, low, medium, high, max)
 /voice [LANG] talk instead of typing (/voice off ends it)
 /steer TEXT   tell the model something while it answers, without stopping it
 /tools        the tools the model has
-/plugins      the plugins that are on
+/plugins      packages, plugins, skills, agent types, MCP servers and hooks; on and off
 /feedback     open a GitHub issue to report a problem or idea
 /exit         quit (or Ctrl-D)
 !command      run a shell command and show the model its output
@@ -838,7 +1011,10 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
     replay(&mut screen, &agent);
     tui::set_preview(settings.preview_lines);
     screen.set_info(&agent.model, agent.effort.as_deref(), &cwd);
-    screen.set_session(&agent.session.title());
+    screen.set_session(&shown_title(agent));
+    // A resumed conversation (bla -r, bla -c) shows what it has spent so far, not 0.
+    let (sent, got) = session_totals(&agent.session.id);
+    screen.set_usage(sent, got);
     screen.watch_pr(agent.session.cwd.clone());
     let mut commands: Vec<(String, String)> = CHAT_HELP
         .lines()
@@ -868,7 +1044,9 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
     loop {
         busy.store(false, Ordering::Relaxed);
         screen.accept_empty(wizard.is_some());
-        let Some(line) = screen.read_line() else {
+        // What was typed on the command line (`bla audit PATH`) comes first, as if typed here.
+        let first = FIRST_INPUT.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(line) = first.or_else(|| screen.read_line()) else {
             break;
         };
         if let Some(w) = wizard.as_mut() {
@@ -934,10 +1112,20 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                 "new" | "clear" => {
                     agent.switch(Session::new(&agent.session.cwd.clone(), &agent.model));
                     screen.clear();
-                    screen.set_session(&agent.session.title());
+                    screen.set_session(&shown_title(agent));
                     screen.notice("New session.");
                 }
-                "sessions" => screen.say(&sessions_text()),
+                // One way to pick a conversation: /resume, which opens the picker.
+                "sessions" => screen.error("/sessions is now /resume: it opens the picker of conversations."),
+                // What is remembered, in a window: k forgets one, or all (asked twice). Text for scripts comes from the
+                // memory plugin.
+                "memory" if args.is_empty() => {
+                    screen.session_dialog(picker::Dialog::panel(panel::memory_page(&plugins::memory::Store::shared())));
+                    // What was forgotten there leaves this conversation's prompt too, not only the next one's.
+                    if matches!((agent.host.immediate())("memory-forgotten", ""), Some(Ok(t)) if t == "changed") {
+                        agent.build_system();
+                    }
+                }
                 "decide" => {
                     let (w, first) = decide::Wizard::start(args);
                     wizard = Some(w);
@@ -971,14 +1159,67 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                             if let Some(me) = &agent.registered {
                                 me.lock().unwrap_or_else(|e| e.into_inner()).called(&agent.session.title());
                             }
-                            screen.set_session(&agent.session.title());
+                            screen.set_session(&shown_title(agent));
                             screen.notice(&format!("Session: {}", agent.session.title()));
                         }
                         Err(e) => screen.error(&e),
                     }
                 }
+                // Installing: shown first, then asked. Uninstalling asks too.
+                "plugins" if args.starts_with("install ") || args == "install" => {
+                    let source = args.trim_start_matches("install").trim();
+                    match packages::fetch(source, &agent.session.cwd) {
+                        Ok(fetched) => {
+                            let question = format!(
+                                "Install {} from {}? It adds:\n  {}\nHooks and servers run on this machine.",
+                                fetched.name,
+                                fetched.source,
+                                fetched.contents.join("\n  ")
+                            );
+                            match screen.choose(&question, &["Install".to_string(), "Cancel".to_string()]).as_deref() {
+                                Some("Install") => match packages::install(fetched) {
+                                    Ok(said) => screen.notice(&said),
+                                    Err(e) => screen.error(&e),
+                                },
+                                _ => {
+                                    packages::discard(fetched);
+                                    screen.notice("Not installed.");
+                                }
+                            }
+                        }
+                        Err(e) => screen.error(&e),
+                    }
+                }
+                "plugins" if args.starts_with("uninstall ") => {
+                    let name = args.trim_start_matches("uninstall").trim();
+                    let question = format!("Uninstall {name}? Its folder is deleted.");
+                    if screen.choose(&question, &["Uninstall".to_string(), "Keep it".to_string()]).as_deref() == Some("Uninstall") {
+                        match packages::uninstall(name) {
+                            Ok(said) => screen.notice(&said),
+                            Err(e) => screen.error(&e),
+                        }
+                    }
+                }
+                // Shown and asked first, as an install is: an update can add hooks, servers or a program.
+                "plugins" if args.starts_with("update ") => match packages::check_update(args.trim_start_matches("update").trim()) {
+                    Ok(None) => screen.notice("Already up to date."),
+                    Ok(Some(update)) => match screen.choose(&update.question(), &["Update".to_string(), "Cancel".to_string()]).as_deref() {
+                        Some("Update") => match update.apply() {
+                            Ok(said) => screen.notice(&said),
+                            Err(e) => screen.error(&e),
+                        },
+                        _ => {
+                            update.discard();
+                            screen.notice("Not updated.");
+                        }
+                    },
+                    Err(e) => screen.error(&e),
+                },
+                // One window for what extends bla; each of these opens its tab. `/mcp add` and `/mcp remove` stay the
+                // mcp plugin's.
+                "plugins" | "skills" | "agents" if args.is_empty() => open_plugins(agent, &mut screen, name),
+                "mcp" if args.is_empty() => open_plugins(agent, &mut screen, name),
                 "context" | "status" | "config" | "usage" | "stats" | "autocompact" | "jobs" => {
-                    // /context and /agents are plain output, so scripted and queued input never waits on a window.
                     if name == "context" {
                         screen.show_page(picker::Panel::simple("Context", panel::context_sections(agent, &settings)));
                     } else if name == "jobs" {
@@ -991,10 +1232,14 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                         };
                         let page = picker::Panel::tabbed(
                             "Jobs",
-                            panel::job_tabs(jobs.as_deref(), &|id| match (agent.host.immediate())("jobs", &id.to_string()) {
-                                Some(Ok(text)) => Some(text),
-                                _ => None,
-                            }),
+                            panel::job_tabs(
+                                jobs.as_deref(),
+                                &|id| match (agent.host.immediate())("jobs", &id.to_string()) {
+                                    Some(Ok(text)) => Some(text),
+                                    _ => None,
+                                },
+                                (&agent.session.id, &agent.session.cwd),
+                            ),
                         );
                         // `/jobs NAME` opens that page rather than the list, so stepping into a job from the
                         // strip lands on it instead of making you hunt along a row.
@@ -1003,12 +1248,27 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                         if let Some(id) = picked.as_deref().and_then(|p| p.strip_prefix("agent:")) {
                             screen.view_agent(id);
                         }
+                        // Picking a piece of work shows the conversation that made it, the way an agent is gone into: the
+                        // strip's first row comes back here. Taking that conversation up is /resume, said on screen.
+                        if let Some(dir) = picked.as_deref().and_then(|p| p.strip_prefix("work:")) {
+                            match work::items().into_iter().find(|i| i.dir == std::path::Path::new(dir)) {
+                                Some(work::Item { session: Some(session), .. }) if session == agent.session.id => {
+                                    screen.notice("That work was done in this conversation: it is above.")
+                                }
+                                Some(i @ work::Item { session: Some(_), .. }) => {
+                                    let session = i.session.clone().unwrap_or_default();
+                                    screen.view_conversation(&session, &format!("{} {}", i.kind, i.id));
+                                }
+                                Some(i) => screen.notice(&format!("No conversation was recorded for the {} {}. Its files are in {}.", i.kind, i.id, i.dir.display())),
+                                None => {}
+                            }
+                        }
                     } else if name == "autocompact" {
                         screen.session_dialog(picker::Dialog::panel(panel::autocompact_page(agent, &settings)));
                     } else {
                         let (_, output) = screen.usage_counts();
-                        let permissions = match (agent.host.immediate())("mode", "") {
-                            Some(Ok(text)) => text.trim_start_matches("Permission mode:").trim().to_string(),
+                        let permissions = match (agent.host.immediate())("permission-mode", "") {
+                            Some(Ok(text)) => text,
                             _ => "unavailable".into(),
                         };
                         let page = panel::build(agent, &settings, output, &permissions).at(name);
@@ -1023,23 +1283,12 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                         let Some(id) = screen.session_dialog(dialog) else { continue };
                         id
                     };
-                    let args = id.as_str();
-                    match if args.starts_with("app:") { app_chats::open(args, &agent.session.cwd, &agent.model) } else { Session::open(args) } {
-                        // Another folder has its own settings, trust and plugins: start bla there instead.
-                        Ok(s) if s.cwd != agent.session.cwd => screen.error(&format!("That session is in {}; run bla -r {args} there.", s.cwd.display())),
-                        Ok(s) => {
-                            let n = s.messages.len();
-                            agent.switch(s);
-                            screen.clear();
-                            replay(&mut screen, &agent);
-                            screen.set_session(&agent.session.title());
-                            screen.notice(&format!("Resumed {} ({n} messages).", agent.session.title()));
-                        }
-                        Err(e) => screen.error(&e),
-                    }
+                    resume_into(agent, &mut screen, &id);
                 }
+                // One way to choose a model: the picker. Names are long and exact, so nobody is asked to type one; what is
+                // typed after /model narrows the picker. The picker itself sends the exact name back, which switches.
                 // Embedders, image models and the molecular job APIs are all in /v1/models; none of them answers a question.
-                "model" | "models" if args.is_empty() => match agent.provider.models_with_context() {
+                "model" if args.is_empty() || !listed_models(agent).is_ok_and(|l| l.iter().any(|(m, _)| m == args)) => match listed_models(agent) {
                     Ok(list) => {
                         // Only models that chat can be chosen; the context size each one reports comes with the list.
                         let choices: Vec<_> = list
@@ -1058,30 +1307,27 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                         if choices.is_empty() {
                             screen.error("The endpoint lists no chat models.");
                         } else {
-                            screen.pick(tui::Picker::new("Model", "model", choices));
+                            screen.pick(tui::Picker::new("Model", "model", choices).filtered(args));
                         }
                     }
                     Err(e) => screen.error(&e),
                 },
                 // Clef answers typed questions about a situation, not messages: choosing it starts /decide.
-                "model" if blablador_models::kind(model_and_effort(args).0) == blablador_models::Kind::Decision => {
+                "model" if blablador_models::kind(args) == blablador_models::Kind::Decision => {
                     let (w, first) = decide::Wizard::start("");
                     wizard = Some(w);
                     screen.say(&format!("{} is a decision model, not a chat model; the chat stays on {}.\n\n{first}", decide::MODEL, agent.model));
                 }
-                "model" if !blablador_models::is_chat_capable(model_and_effort(args).0) => screen.error(&format!(
+                "model" if !blablador_models::is_chat_capable(args) => screen.error(&format!(
                     "{} is for {}, not for chatting.",
-                    model_and_effort(args).0,
-                    blablador_models::kind(model_and_effort(args).0).name()
+                    args,
+                    blablador_models::kind(args).name()
                 )),
                 "model" => {
-                    let (args, effort) = model_and_effort(args);
-                    if let Some(e) = effort {
-                        agent.effort = Some(e.into());
-                        let _ = Settings::save_user("effort", serde_json::Value::from(e));
-                    }
                     let carried = panel::measure(agent).total;
                     agent.model = args.to_string();
+                    // The prompt names the model answering: the next request, which goes to the new one, says so.
+                    agent.build_system();
                     let _ = Settings::save_user("model", serde_json::Value::from(args));
                     screen.set_info(&agent.model, agent.effort.as_deref(), &cwd);
                     let window = context::resolve(args, agent.provider.context_length(args));
@@ -1181,16 +1427,37 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
                 }
                 "tools" => screen
                     .say(&agent.host.tools().iter().map(|t| format!("{:<12} {}", t.name(), util::clip(t.description(), 100))).collect::<Vec<_>>().join("\n")),
-                "plugins" => screen.say(&agent.host.plugins.iter().map(|p| format!("{:<13} {}", p.name(), p.description())).collect::<Vec<_>>().join("\n")),
+                "plugins" => screen.error("/plugins opens the window; /plugins install SOURCE, /plugins uninstall NAME, /plugins update NAME."),
                 "system" => screen.say(agent.system_prompt()),
                 "feedback" => {
                     let url = blablador_models::feedback_url(env!("CARGO_PKG_VERSION"), blablador_models::platform_name());
                     let how = if util::open_url(&url) { "Opened in your browser" } else { "Open this in a browser" };
                     screen.say(&format!("{how} to send feedback:\n{url}"));
                 }
+                // In a folder with a stopped audit, ask before starting another: a question, not an action word.
+                "audit" if !args.split_whitespace().any(|a| a.starts_with('-')) => {
+                    let target = if args.trim().is_empty() { agent.session.cwd.clone() } else { util::resolve(&agent.session.cwd, args.trim()) };
+                    let args = match audit::stopped_of(&target) {
+                        Some(id) => {
+                            let question = format!("A stopped audit of {} ({id}) is here. Resume it, or start again?", target.display());
+                            match screen.choose(&question, &["Resume it".to_string(), "Start again".to_string()]).as_deref() {
+                                Some("Resume it") => format!("--resume {id}"),
+                                Some(_) => args.to_string(),
+                                None => continue,
+                            }
+                        }
+                        None => args.to_string(),
+                    };
+                    match agent.command("audit", &args) {
+                        Some(Ok(CommandResult::Output(text))) => screen.say(&text),
+                        Some(Err(e)) => screen.error(&e),
+                        _ => {}
+                    }
+                }
                 _ => match agent.command(name, args) {
                     Some(Ok(CommandResult::Output(text))) => screen.say(&text),
                     Some(Ok(CommandResult::Prompt(prompt))) => {
+                        name_by_command(agent, name, args);
                         if let Err(e) = agent.turn(&prompt, &mut screen) {
                             screen.error(&e);
                         }
@@ -1210,6 +1477,8 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
         if let Err(e) = agent.turn(input, &mut screen) {
             screen.error(&e);
         }
+        // A new chat is named by its first message, so the box's top edge says so from here on.
+        screen.set_session(&shown_title(agent));
         // The same history as the app: this chat shows up there, and stays up to date.
         app_chats::share(&agent.session, &agent.model);
         if let Some(trouble) = screen.voice_trouble() {
@@ -1221,9 +1490,12 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
             agent.build_system();
         }
     }
-    // Something started here may still be going: a dev server, a long test run, an agent. Stopping it without
-    // asking throws away work the user asked for; leaving it without asking leaves processes behind they did
-    // not agree to. So the question is put while the screen is still up, and the answer is theirs.
+    // Exit means exit: every agent and team this chat started stops with it. Only the user's own shell commands — a
+    // dev server, a long build — are asked about, since those can rightly outlive the chat. The question is put while
+    // the screen is still up, and the answer is theirs.
+    for (dir, _) in registry::self_id().map(|me| team::running_owned_by(&me)).unwrap_or_default() {
+        team::kill(&dir);
+    }
     let left = {
         use crate::ui::Ui;
         let running = jobs::table().still_running();
@@ -1231,7 +1503,12 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
             0
         } else {
             let what = util::clip(&running.join(", "), 120).to_string();
-            let question = format!("{} still running: {what}. Leave them, or stop them?", if running.len() == 1 { "1 background job is".into() } else { format!("{} background jobs are", running.len()) });
+            let question = format!(
+                "{} still running: {what}. Leave {} running, or stop {}?",
+                if running.len() == 1 { "1 shell command is".into() } else { format!("{} shell commands are", running.len()) },
+                if running.len() == 1 { "it" } else { "them" },
+                if running.len() == 1 { "it" } else { "them" }
+            );
             let options = ["Stop them".to_string(), "Leave them running".to_string()];
             // No answer is the safe answer: stopping is what bla has always done at the end of a session.
             match screen.choose(&question, &options).as_deref() {
@@ -1253,7 +1530,7 @@ fn run_chat(agent: &mut Agent, settings: &Settings, busy: &AtomicBool, thinking:
     }
     if left > 0 {
         // Said after the screen is down, so it is still on the terminal once bla is gone.
-        println!("{left} background job{} left running.", if left == 1 { "" } else { "s" });
+        println!("{left} shell command{} left running.", if left == 1 { "" } else { "s" });
     }
     println!("Session {} · bla -r {} to continue", agent.session.id, agent.session.id);
 }

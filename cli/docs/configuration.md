@@ -47,7 +47,8 @@ in a command or shell history. Use the hidden prompt for manual entry.
 
 Default mode allows ordinary reads and edits inside the working directory. Many shell commands, including builds
 and tests, can run without a prompt. Careful mode asks before edits and commands other than read-only checks.
-Choose a mode with `/mode`. Use `/undo` for checkpointed file edits. It cannot reverse arbitrary shell effects.
+Shift+Tab cycles default, careful and plan, and the line under the input box always shows the mode; yolo is on the
+way round only after `/yolo`. Use `/undo` for checkpointed file edits. It cannot reverse arbitrary shell effects.
 
 The **Always** approval is remembered for the project (in `~/.bla/approvals.json`) and covers the program and its
 subcommand: approving `cargo test --release` also allows `cargo test` and `cargo test foo` later, and `npm run
@@ -123,10 +124,11 @@ Other safeguards:
 
 `~/.bla/settings.json`, then the project's `.bla/settings.json`. A repository you cloned shouldn't be able to run
 code on your machine, so until you run `bla trust` in it, only its `model`, `effort` and its `deny`/`ask` rules
-are read. Its hooks, plugins, skills, allow rules and endpoint are ignored.
+are read. Its hooks, plugins, skills, agent types, recipes, allow rules and endpoint are ignored.
 
 `/config` shows the settings in use, which file each came from and what an untrusted project had ignored, and
-changes the common ones in place — the permission mode, thinking effort, the step budgets and auto-compaction.
+changes the common ones in place — the permission mode, thinking effort, the step budgets, auto-compaction and the
+agent limits, `teamVoters` and `teamModels` among them.
 Anything it changes is written to `~/.bla/settings.json` and applies to new chats; the rest of the file, and
 the settings below that are lists rather than choices, are edited by hand.
 
@@ -139,18 +141,27 @@ the settings below that are lists rather than choices, are edited by hand.
 | `autoCompact` | summarise the conversation before it outgrows the window (`true`) |
 | `autoCompactWindow` | the budget it may fill, in **tokens**, or `"auto"` to follow whichever model is in use (`"auto"`) |
 | `autoCompactRatio` | what `auto` means: this share of the model's own window, the rest being room for the system prompt, the tools and the reply (`0.85`) |
+| `modelInPrompt` | tell the model which model it is, in the system prompt, again after each `/model` (`true`; `false` leaves the prompt as it was before) |
 | `onModelSwitch` | when a switch leaves the conversation too big for the new model: `"trunc"` drops the oldest messages, `"compact"` summarises them into one. Both say what they did, and the session log keeps everything either way (`"trunc"`) |
 | `maxAgents` | agents alive at once, this conversation included (8). The real governor is requests a minute, which is why this is a setting: many small fast workers and a couple of strong ones draw on different models' limits |
-| `maxAgentDepth` | how far agents may nest (1). 1 lets this conversation start agents; 2 would let those start their own. A tree of agents multiplies requests against one key |
+| `maxAgentDepth` | how far agents may nest (3). 1 lets only this conversation start agents; 2 lets those start their own. `maxAgents` still caps how many are alive at once, however deep |
+| `teamStart` | who starts a team: `user` (only a typed `/swarm`, one team each time) or `auto` (the model may also start one team by itself for each message; the permission mode still asks first unless it is yolo) |
+| `perModel` | how many requests a team (across its whole tree of sub-teams) sends to one model at once (`0`, no limit of bla's own). A rate limit (HTTP 429) still drops that model to one at a time until it answers again, so your account's limit decides. An audit sends 2 to each model unless this is set. More agents at once also need `maxAgents` raised. Read when a team or audit starts |
+| `teamBudget` | the most requests one team may spend, its sub-teams included (`0`, no limit: it runs until its work is done or you stop it in `/jobs`). A recipe's own `budget` counts too, and the smaller applies. Read when a team starts |
+| `teamVoters` | how many reviewers must accept a team's unit that no program can check, a vote (2; at least 1). They run on the unit's models, as its worker does, one model again when its list is shorter. A recipe's `voters` or a unit's `vote:N` may ask for more, never fewer, so a package cannot lower it. Read when a team starts |
+| `teamModels` | the models a team's agents run on, in order of preference, where its recipe names none and the main agent passed none to `team_start` (`[]`, any model the endpoint serves, starting on the conversation's). An agent starts on the first and moves down the list on a rate limit or an error, never outside it. The recipe's lists come first, then `team_start`'s, then this. `/config` offers none or this chat's model alone; write a longer list here. Evals set it to pin a run's models. See [which models a team uses](plugins.md#which-models-a-team-uses) |
 | `previewLines` | how many lines of something long are shown before the rest is folded away — a tool's output, an agent's answer, a message from another session (3). Raise it when you would rather see more without clicking |
 | `compactAt` | **superseded** by `autoCompactWindow`. It counted bytes and ignored the model, so the same number meant "never compact" on a small model and "compact constantly" on a large one. Still read, and converted as the bytes it was |
 | `permissions` | above |
 | `hooks` | [Hook events](plugins.md#hooks) |
 | `plugins` | `{"disabled": ["memory"], "external": [{"name": "x", "command": ["python3", "x.py"]}]}` |
+| `packages`, `skills`, `agentTypes`, `mcpServers` | `{"disabled": ["name"]}`: what `/plugins` has turned off. Built-in skills, recipes and agent types stay on |
 
 CLI settings and sessions live in `~/.bla` (or `BLA_HOME`): `settings.json`, `sessions/`, `agents/`, `jobs/`,
-`skills/`, `memory/`, `plugins/`, `AGENTS.md` (instructions for every project), `history`, `stats.jsonl` and
-`tokens.json`. See [what each holds](../../docs/architecture/storage.md#agents-mailboxes-and-jobs).
+`skills/` (skills and [your recipes](plugins.md#recipes)), `memory/`, `plugins/`, `agent-types/` ([your agent
+types](plugins.md#agent-types)), `work/` (a folder per piece of work: teams, audits, recipes such as `/proof`), `recipes/` (recipe
+files from before), `AGENTS.md` (instructions for every project), `history`, `stats.jsonl` and `tokens.json`. A
+trusted project can add its own in `.bla/skills/`, `.bla/agent-types/` and `.bla/recipes/`. See [what each holds](../../docs/architecture/storage.md#agents-mailboxes-and-jobs).
 
 ## Running without internet
 
@@ -165,14 +176,14 @@ Besides the model endpoint, bla reaches the network in four places, and each can
 - the update check at the start of a chat, which is not a plugin: set `BLA_NO_UPDATE_CHECK=1` (or start with
   `--quiet`).
 
-`proof` downloads Lean and Mathlib when you run `/proof setup`; turn it off too if it must never do that. To use a
+`lean` downloads Lean and Mathlib when you agree to it (the proof recipe asks, or you type `/lean setup`; in the apps, `/proof setup`); turn it off too if it must never do that. To use a
 model server on this machine or your network:
 
 ```json
 {
   "endpoint": "http://localhost:8000/v1",
   "model": "the-name-your-server-uses",
-  "plugins": {"disabled": ["web", "blablador", "mcp", "proof"]}
+  "plugins": {"disabled": ["web", "blablador", "mcp", "lean"]}
 }
 ```
 
@@ -199,7 +210,8 @@ dense code sit at very different ratios, and a fixed "about four characters a to
 them. Old samples are halved once they pile up, so a Blablador alias that starts pointing at another model
 is followed rather than outvoted by its own history. Delete the file to start the measurements again.
 
-`stats.jsonl` is an append-only line per request — when, which model, which session, tokens in and out — and a line for
+`stats.jsonl` is an append-only line per request — when, which model, which session, tokens in and out, and how fast
+it was (`ft`, seconds to the first word, and `tps`, tokens a second after it) — and a line for
 every rate limit bla was refused by. `/stats` and `/usage` read it. It is deliberately separate from the
 session logs: deleting a session keeps the totals, and compaction rewrites a session's history while these
 lines are never rewritten. Nothing in it leaves the machine. Delete the file to forget the history.

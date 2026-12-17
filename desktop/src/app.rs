@@ -450,6 +450,13 @@ impl App {
                 if !self.audit.resumable() {
                     return Some("There is no stopped audit to carry on".into());
                 }
+                // One audit at a time on this machine, as for a new one (and as the Mac app checks).
+                if self.audit.running() {
+                    return Some("An audit is already running; /audit stop stops it".into());
+                }
+                if let Some(folder) = crate::audit::running_elsewhere() {
+                    return Some(format!("Another audit is running ({}), started outside this app; it has to finish first", folder.display()));
+                }
                 let api = self.api();
                 self.audit.resume(ctx, &api);
                 let folder = self.audit.folder().map(|f| f.display().to_string()).unwrap_or_default();
@@ -461,16 +468,13 @@ impl App {
         if self.audit.running() {
             return Some("An audit is already running; /audit stop stops it".into());
         }
-        // One started somewhere else (a terminal, another app, before this one was opened) is shown, not started
-        // again: /audit, /audit attach, and the side panel's button all follow it.
-        if let Some(folder) = crate::audit::running_elsewhere() {
-            let api = self.api();
-            self.audit.attach(ctx, &api, folder.clone());
-            self.audit_in_chat(format!("/audit (following the audit of {})", folder.display()));
-            return None;
-        }
+        // One at a time on this machine. One started somewhere else (a terminal, another app) is that one's to show
+        // and stop; it is not followed here.
         if arg.trim() == "attach" {
-            return Some("No audit is running".into());
+            return Some("An audit is shown by the app or terminal that started it".into());
+        }
+        if let Some(folder) = crate::audit::running_elsewhere() {
+            return Some(format!("Another audit is running ({}), started outside this app; it has to finish first", folder.display()));
         }
         let typed = std::path::PathBuf::from(arg.trim());
         let folder = if !arg.trim().is_empty() && typed.is_dir() { Some(typed) } else { rfd::FileDialog::new().set_title("Folder to audit").pick_folder() };

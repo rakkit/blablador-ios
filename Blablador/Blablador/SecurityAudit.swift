@@ -52,22 +52,21 @@ final class SecurityAudit: ObservableObject {
 
     /// The + panel's Security audit and `/audit [folder | stop | resume]`: a folder typed after the command is used
     /// as it is, a bare one (or one that isn't a folder) asks for it. The audit is answered in the chat, as a
-    /// question would be: its steps as they happen, then the report.
+    /// question would be: its steps as they happen, then the report. Only audits this app started are shown or
+    /// stopped here: one that another bla runs is that bla's.
     /// Returns a line for the user when there is nothing to do.
     @discardableResult
     func begin(typed: String, store: ChatStore) -> String? {
         switch typed.lowercased() {
         case "stop":
-            guard running || Self.runningAudit() != nil else { return "No audit is running" }
+            guard running else { return "No audit started here is running" }
             stop()
             return "Stopping after the jobs that are running…"
         case "attach":
-            if running { return "The audit is already shown in a chat" }
-            guard let other = Self.runningAudit() else { return "No audit is running" }
-            attach(to: other, store: store)
-            return nil
+            return "An audit is shown by the app or terminal that started it"
         case "resume":
             if running { return "The audit is still running" }
+            if Self.runningAudit() != nil { return "Another audit is running; it has to finish first" }
             // The newest audit that didn't finish, also one started before the app was last opened or in a terminal.
             guard let last = Self.lastUnfinished() else { return "There is no stopped audit to carry on" }
             auditID = last.id
@@ -79,11 +78,8 @@ final class SecurityAudit: ObservableObject {
         default: break
         }
         if running { return "An audit is already running; /audit stop stops it" }
-        // One started in a terminal, another app or before the app restarted: follow it instead of asking for a folder.
-        if typed.isEmpty, let other = Self.runningAudit() {
-            attach(to: other, store: store)
-            return nil
-        }
+        // One audit at a time on this machine; one started in a terminal or elsewhere is that one's to show and stop.
+        if Self.runningAudit() != nil { return "Another audit is running, started outside this app; it has to finish first" }
         var isDir: ObjCBool = false
         let folder: URL?
         if !typed.isEmpty, FileManager.default.fileExists(atPath: typed, isDirectory: &isDir), isDir.boolValue {
@@ -97,48 +93,46 @@ final class SecurityAudit: ObservableObject {
         return nil
     }
 
-    private func attach(to other: (id: String, folder: URL?), store: ChatStore) {
-        let shown = other.folder?.path ?? other.id
-        answer = store.appendActivity(title: "Security audit of \(other.folder?.lastPathComponent ?? other.id)",
-                                      request: "/audit (following the audit of \(shown))").message
-        launch(arguments: ["audit", "--attach", "--json"],
-               folder: other.folder ?? FileManager.default.homeDirectoryForCurrentUser, store: store)
-    }
-
-    nonisolated static func auditsDir(home: URL?) -> URL {
+    /// Where bla keeps audits: `work/audit` in `~/.bla` (or BLA_HOME), and `audits`, where they were before.
+    nonisolated static func auditsDirs(home: URL?) -> [URL] {
         let base = home ?? ProcessInfo.processInfo.environment["BLA_HOME"].map { URL(fileURLWithPath: $0) }
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".bla")
-        return base.appendingPathComponent("audits")
+        return [base.appendingPathComponent("work").appendingPathComponent("audit"), base.appendingPathComponent("audits")]
+    }
+
+    /// Every audit folder in both places, newest first: ids start with the date and time.
+    nonisolated static func auditFolders(home: URL?) -> [URL] {
+        auditsDirs(home: home).flatMap { dir in
+            ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).map { dir.appendingPathComponent($0) }
+        }.sorted { $0.lastPathComponent > $1.lastPathComponent }
+    }
+
+    /// Whether the audit in this folder is running now (`running` holds a live pid).
+    nonisolated static func isRunning(_ audit: URL) -> Bool {
+        guard let text = try? String(contentsOf: audit.appendingPathComponent("running"), encoding: .utf8),
+              let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 0 else { return false }
+        return kill(pid, 0) == 0
     }
 
     /// The audit running now anywhere (`audits/<id>/running` holds a live pid), and its folder when known.
     nonisolated static func runningAudit(home: URL? = nil) -> (id: String, folder: URL?)? {
-        let dir = auditsDir(home: home)
-        let ids = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
-        for id in ids.sorted().reversed() {
-            let audit = dir.appendingPathComponent(id)
-            guard let text = try? String(contentsOf: audit.appendingPathComponent("running"), encoding: .utf8),
-                  let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 0,
-                  kill(pid, 0) == 0 else { continue }
+        for audit in auditFolders(home: home) where isRunning(audit) {
             let target = (try? Data(contentsOf: audit.appendingPathComponent("state.json")))
                 .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
                 .flatMap { $0["target"] as? String }
-            return (id, target.map { URL(fileURLWithPath: $0) })
+            return (audit.lastPathComponent, target.map { URL(fileURLWithPath: $0) })
         }
         return nil
     }
 
-    /// The newest audit in `~/.bla/audits` (or BLA_HOME's) that never got to its report, and its folder.
+    /// The newest stopped audit (never got to its report, and nothing runs it), and its folder.
     nonisolated static func lastUnfinished(home: URL? = nil) -> (id: String, folder: URL)? {
-        let dir = auditsDir(home: home)
-        let ids = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
-        // Ids start with the date and time, so the newest sorts last.
-        for id in ids.sorted().reversed() {
-            guard let data = try? Data(contentsOf: dir.appendingPathComponent(id).appendingPathComponent("state.json")),
+        for audit in auditFolders(home: home) where !isRunning(audit) {
+            guard let data = try? Data(contentsOf: audit.appendingPathComponent("state.json")),
                   let state = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let target = state["target"] as? String,
                   ((state["phase"] as? NSNumber)?.intValue ?? 0) < 5 else { continue }
-            return (id, URL(fileURLWithPath: target))
+            return (audit.lastPathComponent, URL(fileURLWithPath: target))
         }
         return nil
     }
@@ -154,7 +148,7 @@ final class SecurityAudit: ObservableObject {
             return t.hasPrefix("Audit ") ? "**\(t)**" : "- \(t)"
         }
         if running { lines.append(progress.isEmpty ? (lines.isEmpty ? "_Starting the audit…_" : "") : "\n_\(progress)…_") }
-        if stopped { lines.append("\n**Stopped.** Type `/audit resume` to carry on (or `bla audit --resume \(auditID ?? "ID")` in a terminal).") }
+        if stopped { lines.append("\n**Stopped.** Type `/audit resume` to carry on (or `/audit` in bla, in that folder).") }
         if let error { lines.append("\n**The audit failed:** \(error)") }
         return lines.joined(separator: "\n")
     }
@@ -199,6 +193,9 @@ final class SecurityAudit: ObservableObject {
     private var process: Process?
     private var buffer = Data()
     private var sawJSON = false
+    /// What bla last wrote to stderr: when it refuses without a JSON line (another audit is running, no key), that is
+    /// what to show, not a guess that this bla cannot audit.
+    private var refusal = ""
     private weak var store: ChatStore?
 
     static let cannotAudit = "This build's bla can't audit; install bla from the releases."
@@ -219,21 +216,9 @@ final class SecurityAudit: ObservableObject {
         launch(arguments: ["audit", "--resume", id, "--json"], folder: folder, store: store, keepEvents: true)
     }
 
-    /// `bla audit --stop` asks whichever audit is running (ours or one we only follow) to finish the jobs in
-    /// flight and stop; without that bla, SIGINT to our own child does the same.
+    /// Stops this app's own audit the way Ctrl-C does: it finishes the jobs in flight, saves, and can be resumed.
     func stop() {
-        guard let bla = Self.executable else { process?.interrupt(); return }
-        let stopper = Process()
-        stopper.executableURL = bla
-        stopper.arguments = ["audit", "--stop"]
-        stopper.standardInput = FileHandle.nullDevice
-        stopper.standardOutput = FileHandle.nullDevice
-        stopper.standardError = FileHandle.nullDevice
-        let own = process
-        stopper.terminationHandler = { p in
-            if p.terminationStatus != 0 { DispatchQueue.main.async { own?.interrupt() } }
-        }
-        do { try stopper.run() } catch { process?.interrupt() }
+        process?.interrupt()
     }
 
     private func launch(arguments: [String], folder: URL, store: ChatStore, keepEvents: Bool = false) {
@@ -243,7 +228,7 @@ final class SecurityAudit: ObservableObject {
         if !keepEvents { events = []; outputs = []; auditID = nil }
         working = [:]
         phase = nil; progress = ""; result = nil; stopped = false; error = nil
-        buffer = Data(); sawJSON = false
+        buffer = Data(); sawJSON = false; refusal = ""
         guard let bla = Self.executable else { error = Self.cannotAudit; show(finished: true); return }
 
         let process = Process()
@@ -258,8 +243,14 @@ final class SecurityAudit: ObservableObject {
         let out = Pipe(), err = Pipe()
         process.standardOutput = out
         process.standardError = err
-        // Stderr is noise, but it is drained so the pipe never fills and blocks bla.
-        err.fileHandleForReading.readabilityHandler = { handle in _ = handle.availableData }
+        // Stderr is drained so the pipe never fills and blocks bla; its last line is kept, to show when bla refuses
+        // without a JSON line.
+        err.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty else { return }
+            let text = String(decoding: data, as: UTF8.self)
+            Task { @MainActor [weak self] in self?.heard(text) }
+        }
         out.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
             guard !data.isEmpty else { handle.readabilityHandler = nil; return }
@@ -317,11 +308,19 @@ final class SecurityAudit: ObservableObject {
         }
     }
 
+    /// Keeps the last line bla wrote to stderr.
+    private func heard(_ text: String) {
+        if let line = text.split(whereSeparator: \.isNewline).last(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) {
+            refusal = String(line).trimmingCharacters(in: .whitespaces)
+        }
+    }
+
     private func finished(status: Int32) {
         if !buffer.isEmpty { handle(String(decoding: buffer, as: UTF8.self)); buffer = Data() }
         running = false
         process = nil
-        if status != 0, !sawJSON, error == nil { error = Self.cannotAudit }
+        // bla said why it would not run: that, rather than a guess that this bla cannot audit.
+        if status != 0, !sawJSON, error == nil { error = refusal.isEmpty ? Self.cannotAudit : refusal }
         else if status != 0, error == nil, result == nil, !stopped { error = "bla stopped with exit code \(status)." }
         record()
     }

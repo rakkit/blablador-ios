@@ -55,7 +55,10 @@ pub enum Sort {
     Agent,
     /// Something that fires after a while, or every so often.
     Timer,
-
+    /// A team, in its own process: its output is its plan and the latest of its board.
+    Team,
+    /// `bla audit`, in its own process.
+    Audit,
 }
 
 impl Sort {
@@ -64,6 +67,8 @@ impl Sort {
             Sort::Shell => "command",
             Sort::Agent => "agent",
             Sort::Timer => "timer",
+            Sort::Team => "team",
+            Sort::Audit => "audit",
         }
     }
 }
@@ -126,6 +131,8 @@ struct Job {
     /// Left running on purpose when this session ended, so it is not stopped with the rest.
     detached: bool,
     code: Option<Option<i32>>,
+    /// A team's folder, where its plan and board are read from.
+    dir: Option<PathBuf>,
 }
 
 impl Job {
@@ -158,6 +165,28 @@ impl Job {
 
     fn stop(&mut self) {
         match &mut self.body {
+            // A team is asked to stop: no new units, the running ones stopped, and the planner writes the summary.
+            // It ends itself. (Quitting bla stops it at once, from main.)
+            Body::Child(_) if self.sort == Sort::Team => {
+                if let Some(dir) = &self.dir {
+                    let _ = crate::team::stop(dir);
+                }
+            }
+            // An audit is told the way Ctrl-C tells it, so it saves after the jobs in flight; the whole group, so the
+            // signal reaches `bla audit` and not only the shell around it. If it has not ended a while later, it is
+            // killed.
+            Body::Child(child) if self.sort == Sort::Audit => {
+                if self.code.is_none() {
+                    let pid = child.id();
+                    util::term_group(pid);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs(15));
+                        if crate::audit::alive(pid) {
+                            util::kill_group(pid);
+                        }
+                    });
+                }
+            }
             Body::Child(child) => {
                 if self.code.is_none() {
                     util::kill_group(child.id());
@@ -281,6 +310,36 @@ pub fn table() -> &'static Jobs {
 /// asked about at every exit, for ever. Whatever is stopped reports back the same way it would have if it
 /// had finished on its own, so nothing goes quiet without explanation.
 pub fn stop(what: &str) -> String {
+    // A memory from /memory: forgotten, after the page asked.
+    if let Some(id) = what.strip_prefix("memory:") {
+        return match crate::plugins::memory::Store::shared().remove(id) {
+            Ok(()) => "Forgotten, in the apps too.".into(),
+            Err(e) => e,
+        };
+    }
+    if what.starts_with("memory-all:") {
+        let store = crate::plugins::memory::Store::shared();
+        return match store.forget_all() {
+            Ok(()) => format!("Forgotten: every memory is gone from {}.", store.place()),
+            Err(e) => e,
+        };
+    }
+    // A package from /plugins: uninstalled, after the page asked.
+    if let Some(name) = what.strip_prefix("package:") {
+        return match crate::packages::uninstall(name) {
+            Ok(said) => format!("{said} New chats no longer use it."),
+            Err(said) => said,
+        };
+    }
+    if what.starts_with("skill:") || what.starts_with("plugin:") || what.starts_with("agent-type:") || what.starts_with("mcp:") || what.starts_with("fixed:") {
+        return "Nothing to stop: Enter turns it on or off.".into();
+    }
+    // A work folder from the Work tab: deleted, after the page asked.
+    if let Some(dir) = what.strip_prefix("work:") {
+        return match crate::work::delete(std::path::Path::new(dir)) {
+            Ok(said) | Err(said) => said,
+        };
+    }
     if let Some(id) = what.strip_prefix("job:").and_then(|n| n.trim().parse::<usize>().ok()) {
         if let Some(me) = crate::registry::self_id() {
             table().notify(id, &me);
@@ -301,15 +360,11 @@ pub fn stop(what: &str) -> String {
                 Err(why) => why,
             };
         }
-        // A swarm member is run by the coordinator, not from this table, so the swarm is asked to stop it. A
+        // A team's agent is run by the team's own process, not from this table: the team is stopped as a whole. A
         // finished agent has nothing left to stop. Say which it is rather than failing silently.
         return match crate::registry::find(agent) {
             Some(found) if found.live() && found.kind == crate::registry::Kind::Member => {
-                match crate::plugins::swarm::stop_member(agent) {
-                    Some(said) => format!("@{}: {said}", found.name),
-                    // Its swarm is not in this process: another terminal's, or one this conversation has left.
-                    None => format!("@{} is run by a swarm this conversation is not holding, so it cannot be stopped here.", found.name),
-                }
+                format!("@{} belongs to a team: stop the team itself, under Teams and audits.", found.name)
             }
             // Nothing is running it, so stopping it means writing it off: it will not be offered again.
             Some(found) if found.state != crate::registry::State::Retired => {
@@ -355,13 +410,19 @@ impl Jobs {
         let mut list = self.list.lock().unwrap();
         let id = list.iter().map(|j| j.id).max().unwrap_or(0) + 1;
         let name = name.filter(|n| !n.trim().is_empty()).map(String::from).unwrap_or_else(|| util::clip(what, 40).to_string());
-        list.push(Job { id, name, what: what.to_string(), sort, body, output, read: 0, started: Instant::now(), agent, tell: None, log: None, code: None, detached: false });
+        list.push(Job { id, name, what: what.to_string(), sort, body, output, read: 0, started: Instant::now(), agent, tell: None, log: None, code: None, detached: false, dir: None });
         id
     }
 
     /// A shell command in the background: the same shell, without the API key, in its own process group so that
     /// stopping the job stops everything it started — and so that it can outlive this session when asked to.
     pub fn start_shell(&self, command: &str, name: Option<&str>, cwd: &Path) -> Result<usize, String> {
+        self.start_shell_as(command, name, cwd, Sort::Shell)
+    }
+
+    /// As `start_shell`, for bla's own work run as a command (`bla audit`): it is never asked about at exit, and it is
+    /// stopped gently, so it can save where it got to.
+    pub fn start_shell_as(&self, command: &str, name: Option<&str>, cwd: &Path, sort: Sort) -> Result<usize, String> {
         // Its output goes straight to a file, not down a pipe to bla.
         //
         // This is what makes "leave it running" true. With pipes, the moment bla exits the read ends close,
@@ -393,11 +454,21 @@ impl Jobs {
             cmd.process_group(0);
         }
         let child = cmd.spawn().map_err(|e| format!("could not start the shell: {e}"))?;
-        let id = self.add(name, command, Sort::Shell, Body::Child(child), Arc::new(Mutex::new(Buffer::default())), None);
+        let id = self.add(name, command, sort, Body::Child(child), Arc::new(Mutex::new(Buffer::default())), None);
         if let Some(job) = self.list.lock().unwrap().iter_mut().find(|j| j.id == id) {
             job.log = Some(log);
         }
         Ok(id)
+    }
+
+    /// A process bla started itself, kept as a job: a team. `dir` is where its plan and board are.
+    pub fn adopt(&self, name: &str, what: &str, sort: Sort, child: std::process::Child, log: Option<PathBuf>, dir: Option<PathBuf>) -> usize {
+        let id = self.add(Some(name), what, sort, Body::Child(child), Arc::new(Mutex::new(Buffer::default())), None);
+        if let Some(job) = self.list.lock().unwrap().iter_mut().find(|j| j.id == id) {
+            job.log = log;
+            job.dir = dir;
+        }
+        id
     }
 
     /// What a job has written, read from wherever it keeps it.
@@ -405,6 +476,10 @@ impl Jobs {
     /// A shell job writes to its own file, so reading is reading that file and nothing is held in memory for
     /// it. Work on a thread has no file of its own and writes into the ring.
     fn said(&self, job: &Job) -> String {
+        // A team's output is what it has done: its plan and the latest of its board, not its process's log.
+        if let (Sort::Team, Some(dir)) = (job.sort, &job.dir) {
+            return crate::team::status_text(dir);
+        }
         match &job.log {
             Some(path) => std::fs::read_to_string(path).unwrap_or_default(),
             None => String::from_utf8_lossy(&job.output.lock().unwrap().data).to_string(),
@@ -560,15 +635,14 @@ impl Jobs {
         }
     }
 
-    /// Leaves everything still running alone when this session ends, instead of stopping it.
+    /// Leaves the shell commands still running alone when this session ends, instead of stopping them.
     ///
-    /// A shell job is in its own process group and carries on as it stands. An agent's own `bla` process also
-    /// carries on and keeps writing its log, so what it did can be read afterwards from its page — but nothing
-    /// in *this* session will be waiting for its answer once this session is gone.
+    /// Only commands: a dev server or a long build is the user's own program and may rightly outlive the chat. An agent
+    /// or a timer is bla working, and exit means exit — nothing of bla's goes on once it is closed.
     pub fn detach_all(&self) -> usize {
         let mut left = Vec::new();
         for job in self.list.lock().unwrap().iter_mut() {
-            if job.running() {
+            if job.running() && job.sort == Sort::Shell {
                 job.detached = true;
                 let pid = match &job.body {
                     Body::Child(child) => Some(child.id()),
@@ -669,12 +743,13 @@ impl Jobs {
     }
 
     /// How many are still going, for the question asked when the session ends.
+    /// The shell commands still running: what quitting asks about. Agents and timers are not asked about; they stop.
     pub fn still_running(&self) -> Vec<String> {
         self.list
             .lock()
             .unwrap()
             .iter_mut()
-            .filter(|j| !j.detached)
+            .filter(|j| !j.detached && j.sort == Sort::Shell)
             .filter_map(|j| j.running().then(|| format!("{} ({})", j.name, j.sort.label())))
             .collect()
     }
@@ -793,21 +868,25 @@ mod tests {
             }
             "ran out of patience".into()
         });
-        // It is running, so the session-end question would have something to ask about.
-        assert_eq!(jobs.still_running().len(), 1, "{:?}", jobs.still_running());
+        // An agent is not asked about at the end of a session: it stops with bla.
+        assert!(jobs.still_running().is_empty(), "{:?}", jobs.still_running());
         jobs.kill(id).unwrap();
         let text = settle(&jobs, id);
         assert!(seen.load(Ordering::Relaxed), "the work was never told to stop: {text}");
         assert!(text.contains("stopped by the user"), "{text}");
     }
 
+    /// Exit means exit: "leave them running" keeps the user's shell commands, never an agent.
     #[test]
-    fn detached_work_is_left_alone_when_the_session_ends() {
+    fn leaving_jobs_running_keeps_commands_and_stops_agents() {
+        if cfg!(windows) {
+            return;
+        }
         let jobs = Jobs::default();
         let told = Arc::new(AtomicBool::new(false));
         let watched = told.clone();
-        let id = jobs.start_work("kept", "keeps going", None, Sort::Agent, move |stop, _say| {
-            for _ in 0..40 {
+        let agent = jobs.start_work("helper", "an agent", None, Sort::Agent, move |stop, _say| {
+            for _ in 0..400 {
                 if stop.load(Ordering::Relaxed) {
                     watched.store(true, Ordering::Relaxed);
                     break;
@@ -816,13 +895,49 @@ mod tests {
             }
             "done".into()
         });
-        assert_eq!(jobs.detach_all(), 1);
-        // Nothing is left to ask about, and the end of the session does not reach it.
+        let dir = std::env::temp_dir().join(format!("bla-jobs-exit-{}", crate::util::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shell = jobs.start_shell("sleep 2", Some("server"), &dir).unwrap();
+        assert_eq!(jobs.still_running().len(), 1, "only the command is asked about: {:?}", jobs.still_running());
+        assert_eq!(jobs.detach_all(), 1, "only the command is left running");
         assert!(jobs.still_running().is_empty());
         jobs.kill_all();
-        std::thread::sleep(Duration::from_millis(60));
-        assert!(!told.load(Ordering::Relaxed), "a detached job was stopped anyway");
-        let _ = settle(&jobs, id);
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(told.load(Ordering::Relaxed), "the agent stops with bla, whatever the answer");
+        assert!(jobs.all().iter().any(|j| j.id == shell && j.running), "the command the user kept is still going");
+        let _ = settle(&jobs, agent);
+        let _ = jobs.kill(shell);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A team is a job: its output is its plan, k asks it to stop (it ends itself, writing its summary), and quitting
+    /// never asks whether to keep it. The same for an audit: bla's own work stops with bla.
+    #[test]
+    fn a_team_is_a_job_read_from_its_plan_and_stopped_gently() {
+        if cfg!(windows) {
+            return;
+        }
+        let jobs = Jobs::default();
+        let dir = std::env::temp_dir().join(format!("bla-team-job-{}", crate::util::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut plan = crate::team::Plan { task: "fix the parser".into(), ..Default::default() };
+        plan.units.push(crate::team::Unit { id: "lexer".into(), goal: "fix the lexer".into(), status: "running".into(), ..Default::default() });
+        std::fs::write(dir.join("plan.json"), serde_json::to_string(&plan).unwrap()).unwrap();
+        let child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let id = jobs.adopt("team", "fix the parser", Sort::Team, child, None, Some(dir.clone()));
+        let out = jobs.output(id, false).unwrap();
+        assert!(out.contains("lexer") && out.contains("fix the lexer"), "bash_output reads the plan: {out}");
+        assert!(jobs.still_running().is_empty(), "a team is not asked about at quit: it stops");
+        jobs.kill(id).unwrap();
+        assert!(dir.join("stop").exists(), "k asks the team to stop, so the planner can write its summary");
+        assert!(jobs.all().iter().any(|j| j.id == id && j.running), "and leaves it to end itself");
+        // An audit is also bla's own work: never kept running past quitting.
+        let audit = jobs.start_shell_as("sleep 30", Some("audit"), &dir, Sort::Audit).unwrap();
+        assert!(jobs.still_running().is_empty(), "{:?}", jobs.still_running());
+        assert_eq!(jobs.detach_all(), 0, "nothing of bla's is left running");
+        jobs.kill_all();
+        let _ = jobs.kill(audit);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

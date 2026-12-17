@@ -98,6 +98,13 @@ fn identity_rows(session_id: &str, title: &str, agent_id: Option<&str>) -> Vec<R
     rows
 }
 
+/// How many agents this conversation has running against its limits: "2 running · at most 8 at once, 3 deep".
+fn agents_line(settings: &Settings) -> String {
+    let me = crate::registry::self_id();
+    let running = crate::registry::mine().iter().filter(|a| Some(&a.id) != me.as_ref() && a.state.live()).count();
+    format!("{running} running · at most {} at once, {} deep · /config changes it", settings.max_agents, settings.max_agent_depth)
+}
+
 fn session_sections(agent: &Agent, settings: &Settings, output: u64, permissions: &str) -> Sections {
     let project = crate::config::project_root(&agent.session.cwd);
     let branch = crate::plugins::context::git_branch(&agent.session.cwd).map(|b| format!(" · ⎇ {b}")).unwrap_or_default();
@@ -113,7 +120,14 @@ fn session_sections(agent: &Agent, settings: &Settings, output: u64, permissions
         }),
         Row::Pair("Permissions", permissions.to_string()),
         Row::Pair("Messages", format!("{} · {} output tokens this session", agent.session.messages.len(), group(output))),
+        Row::Pair("Agents", agents_line(settings)),
     ]);
+    // The Blablador group decides each model's per-minute limit. Only for Blablador's own endpoint.
+    match crate::plugins::blablador::account_group(&settings.endpoint) {
+        Some(Ok(group)) => rows.push(Row::Pair("Account", format!("Blablador group: {group}"))),
+        Some(Err(why)) => rows.push(Row::Pair("Account", format!("Blablador group unknown: {why}"))),
+        None => {}
+    }
     let mut out = vec![("Session".into(), rows)];
     // Status shows the context in full rather than a teaser with its own tab: there is one answer to
     // "how full is it", and two places showing it is two places to disagree.
@@ -161,28 +175,25 @@ pub fn autocompact_page(agent: &Agent, settings: &Settings) -> Panel {
     .editing("autoCompactWindow")
 }
 
+/// The Config tab: what can be changed right here, and everything else that is set, one view each. The arrows only
+/// ever land on something they can change, so the readings are not rows to walk past on the way: they are a view of
+/// their own, which scrolls the way the Status tab does.
+fn config_tab(agent: &Agent, settings: &Settings) -> Tab {
+    Tab {
+        name: "Config".into(),
+        views: vec![
+            View { name: "Change here".into(), periods: vec![config_sections(agent, settings)], opens: None, kills: None },
+            View { name: "Set elsewhere".into(), periods: vec![elsewhere_sections(agent, settings)], opens: None, kills: None },
+        ],
+    }
+}
+
+/// Every setting the Config tab can change, and nothing else.
 fn config_sections(agent: &Agent, settings: &Settings) -> Sections {
     let (window, _) = window_of(agent);
     let shown = settings.compact_window().map(|n| {
         window_options(window).into_iter().find(|(_, v)| v.as_u64() == Some(n)).map(|(t, _)| t).unwrap_or_else(|| short(n))
     });
-    let user = crate::config::user_settings_path();
-    let project = crate::config::project_root(&agent.session.cwd).join(".bla").join("settings.json");
-    // The readings sit together after the controls, so the two label columns are never side by side.
-    let mut where_from = vec![
-        Row::Pair("Model", format!("{} · /model changes it", agent.model)),
-        Row::Pair("Endpoint", settings.endpoint.clone()),
-        Row::Pair("Rules", format!(
-            "{} allow · {} ask · {} deny · /mode for this chat only",
-            settings.permissions.allow.len(), settings.permissions.ask.len(), settings.permissions.deny.len()
-        )),
-        Row::Pair("Yours", user.display().to_string()),
-        Row::Pair("Project", if project.exists() { project.display().to_string() } else { "none".into() }),
-    ];
-    if project.exists() && !settings.project_trusted {
-        where_from.push(Row::Note("Untrusted: only model, effort and deny/ask read. `bla trust` reads the rest.".into()));
-    }
-    where_from.push(Row::Note("Changes are written to your settings and apply to new chats.".into()));
     vec![
         ("Conversation".into(), vec![
             Row::Set(Setting {
@@ -198,6 +209,20 @@ fn config_sections(agent: &Agent, settings: &Settings) -> Sections {
                 value: shown.unwrap_or_else(|| "auto".into()),
                 options: window_options(window),
                 help: format!("auto follows the model: {}% of its window, {} here.", (settings.auto_compact_ratio * 100.0) as u64, short(settings.compact_limit(window))),
+            }),
+            Row::Set(Setting {
+                key: "autoCompactRatio",
+                label: "What auto means",
+                value: format!("{}% of the window", (settings.auto_compact_ratio * 100.0).round() as u64),
+                options: [0.5, 0.6, 0.7, 0.75, 0.8, 0.85, 0.9].iter().map(|r| (format!("{}% of the window", (r * 100.0) as u64), json!(r))).collect(),
+                help: "The share of the model's window auto-compact may fill; the rest is room for the prompt, tools and reply.".into(),
+            }),
+            Row::Set(Setting {
+                key: "previewLines",
+                label: "Lines before folding",
+                value: settings.preview_lines.to_string(),
+                options: steps_options(&[3, 5, 8, 12, 20, 40]),
+                help: "How many lines of a tool's output, an agent's answer or a message are shown before the rest is folded.".into(),
             }),
             Row::Set(Setting {
                 key: "onModelSwitch",
@@ -221,6 +246,13 @@ fn config_sections(agent: &Agent, settings: &Settings) -> Sections {
                 help: "Not every model has every level. max is sent as high.".into(),
             }),
             Row::Set(Setting {
+                key: "modelInPrompt",
+                label: "Tell the model its name",
+                value: if settings.model_in_prompt { "on".into() } else { "off".into() },
+                options: vec![("on".into(), json!(true)), ("off".into(), json!(false))],
+                help: "The system prompt says which model is answering, and says it again after /model.".into(),
+            }),
+            Row::Set(Setting {
                 key: "maxSteps",
                 label: "Steps a message",
                 value: settings.max_steps.to_string(),
@@ -233,6 +265,57 @@ fn config_sections(agent: &Agent, settings: &Settings) -> Sections {
                 value: settings.goal_max_steps.to_string(),
                 options: steps_options(&[200, 400, 600, 1000, 1500, 2000, 3000]),
                 help: "The same, for a message working on a /goal, which settles itself instead.".into(),
+            }),
+        ]),
+        ("Agents".into(), vec![
+            Row::Set(Setting {
+                key: "maxAgents",
+                label: "Agents at once",
+                value: settings.max_agents.to_string(),
+                options: steps_options(&[2, 4, 6, 8, 12, 16, 24, 32, 64]),
+                help: "How many agents may run at once, this chat included: helpers, a team's planner and workers.".into(),
+            }),
+            Row::Set(Setting {
+                key: "perModel",
+                label: "Requests per model",
+                value: if settings.per_model() == 0 { "no limit".into() } else { settings.per_model().to_string() },
+                options: std::iter::once(("no limit".to_string(), json!(0))).chain(steps_options(&[1, 2, 4, 8, 16, 32, 64])).collect(),
+                help: "How many requests a team sends to one model at once. No limit: the account's own limit decides, since a rate limit drops that model to one at a time until it answers again. An audit keeps its own 2 unless this is set. For many agents, raise Agents at once too.".into(),
+            }),
+            Row::Set(Setting {
+                key: "teamBudget",
+                label: "Team budget",
+                value: if settings.team_budget == 0 { "no limit".into() } else { settings.team_budget.to_string() },
+                options: std::iter::once(("no limit".to_string(), json!(0))).chain(steps_options(&[200, 500, 1000, 2000, 5000, 10000, 50000])).collect(),
+                help: "The most requests one team may spend, its sub-teams included. No limit: a team runs until its work is done or you stop it in /jobs. A recipe's own budget counts too: the smaller applies.".into(),
+            }),
+            Row::Set(Setting {
+                key: "maxAgentDepth",
+                label: "Agent depth",
+                value: settings.max_agent_depth.to_string(),
+                options: steps_options(&[1, 2, 3, 4, 5]),
+                help: "How deep agents may nest: 1 lets this chat start agents, 2 lets those start their own, and so on.".into(),
+            }),
+            Row::Set(Setting {
+                key: "teamStart",
+                label: "Who starts a team",
+                value: if settings.teams_auto() { "auto".into() } else { "user".into() },
+                options: vec![("user".into(), json!("user")), ("auto".into(), json!("auto"))],
+                help: "user: only your /swarm starts a team, one each time. auto: the model may also start one team by itself for each message; your permission mode still asks first unless you chose yolo.".into(),
+            }),
+            Row::Set(Setting {
+                key: "teamVoters",
+                label: "Voters on a unit",
+                value: crate::team::voters_floor(None, settings.team_voters).to_string(),
+                options: steps_options(&[1, 2, 3, 4, 5, 8]),
+                help: "How many reviewers must accept a team's unit that no program can check. They run on the unit's models. A recipe or unit may ask for more, never fewer.".into(),
+            }),
+            Row::Set(Setting {
+                key: "teamModels",
+                label: "Team models",
+                value: team_models_words(&settings.team_models),
+                options: team_models_options(&agent.model, &settings.team_models),
+                help: "The models a team runs on, in order, where its recipe names none: auto is any the endpoint serves, starting on this chat's. A longer list goes in settings.json (teamModels).".into(),
             }),
         ]),
         ("Permissions".into(), vec![
@@ -251,8 +334,132 @@ fn config_sections(agent: &Agent, settings: &Settings) -> Sections {
                 help: "Off, an endpoint that is not this machine must use https, so the key is never sent in the clear.".into(),
             }),
         ]),
+    ]
+}
+
+/// The `teamModels` setting in words: `auto` for none, else the list in its order.
+fn team_models_words(list: &[String]) -> String {
+    if list.is_empty() { "auto".into() } else { list.join(", ") }
+}
+
+/// What the Team models row offers: auto, this chat's model alone, and the list set now when it is neither.
+fn team_models_options(model: &str, set: &[String]) -> Vec<(String, Value)> {
+    let mut out = vec![("auto".to_string(), json!([])), (model.to_string(), json!([model]))];
+    if !set.is_empty() && set != [model] {
+        out.push((team_models_words(set), json!(set)));
+    }
+    out
+}
+
+/// What is set but not changed from the Config tab: by another command, in settings.json, or in the environment.
+fn elsewhere_sections(agent: &Agent, settings: &Settings) -> Sections {
+    let user = crate::config::user_settings_path();
+    let project = crate::config::project_root(&agent.session.cwd).join(".bla").join("settings.json");
+    let mut where_from = vec![
+        Row::Pair("Yours", user.display().to_string()),
+        Row::Pair("Project", if project.exists() { project.display().to_string() } else { "none".into() }),
+    ];
+    if project.exists() && !settings.project_trusted {
+        where_from.push(Row::Note("Untrusted: only model, effort and deny/ask read. `bla trust` reads the rest.".into()));
+    }
+    where_from.push(Row::Note("What Change here sets is written to your settings and applies to new chats.".into()));
+    vec![
+        ("Model".into(), vec![
+            Row::Pair("Model", format!("{} · /model changes it", agent.model)),
+            Row::Pair("Endpoint", format!("{} · {}", settings.endpoint, settings.provider)),
+        ]),
+        ("Rules".into(), rule_rows(settings)),
+        ("Plugins and hooks".into(), plugin_rows(settings)),
+        ("Projects".into(), project_rows(agent, settings)),
+        ("Environment".into(), environment_rows()),
         ("This setup".into(), where_from),
     ]
+}
+
+/// The allow, ask and deny rules, one a line: a count says nothing about which command is let through.
+fn rule_rows(settings: &Settings) -> Vec<Row> {
+    let p = &settings.permissions;
+    let mut rows: Vec<Row> = Vec::new();
+    for (label, list) in [("Allow", &p.allow), ("Ask", &p.ask), ("Deny", &p.deny)] {
+        if list.is_empty() {
+            rows.push(Row::Pair(label, "none".into()));
+        }
+        for (i, rule) in list.iter().enumerate() {
+            rows.push(Row::Pair(if i == 0 { label } else { "" }, rule.clone()));
+        }
+    }
+    rows.push(Row::Note("Edited in settings.json (\"permissions\"), or added with Always when bla asks. /mode changes this chat only.".into()));
+    rows
+}
+
+/// Plugins turned off, programs added as plugins, and hooks by event.
+fn plugin_rows(settings: &Settings) -> Vec<Row> {
+    let off = &settings.plugins.disabled;
+    let mut rows = vec![Row::Pair("Turned off", if off.is_empty() { "none".into() } else { off.join(", ") })];
+    let external: Vec<String> = settings.plugins.external.iter().map(|e| e.name.clone()).collect();
+    rows.push(Row::Pair("Added", if external.is_empty() { "none".into() } else { external.join(", ") }));
+    let hooks: Vec<String> = settings
+        .hooks
+        .as_object()
+        .map(|events| {
+            events
+                .iter()
+                .map(|(event, groups)| {
+                    let n: usize = groups.as_array().map(|g| g.iter().map(|m| m["hooks"].as_array().map_or(0, |h| h.len())).sum()).unwrap_or(0);
+                    format!("{event} ({n})")
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    rows.push(Row::Pair("Hooks", if hooks.is_empty() { "none".into() } else { hooks.join(", ") }));
+    for (label, list) in [
+        ("Packages off", &settings.packages.disabled),
+        ("Skills off", &settings.skills.disabled),
+        ("Agent types off", &settings.agent_types.disabled),
+        ("MCP servers off", &settings.mcp_servers.disabled),
+    ] {
+        rows.push(Row::Pair(label, if list.is_empty() { "none".into() } else { list.join(", ") }));
+    }
+    rows.push(Row::Note("/plugins turns these on and off; settings.json \"plugins\" and \"hooks\" change the rest.".into()));
+    rows
+}
+
+/// Whether this project's own settings are read, and every project trusted so far.
+fn project_rows(agent: &Agent, settings: &Settings) -> Vec<Row> {
+    let root = crate::config::project_root(&agent.session.cwd);
+    let mut rows = vec![Row::Pair(
+        "This project",
+        format!("{} · {}", root.display(), if settings.project_trusted { "trusted" } else { "not trusted (bla trust)" }),
+    )];
+    if settings.trusted_projects.is_empty() {
+        rows.push(Row::Pair("Trusted", "none".into()));
+    }
+    for (i, p) in settings.trusted_projects.iter().enumerate() {
+        rows.push(Row::Pair(if i == 0 { "Trusted" } else { "" }, p.clone()));
+    }
+    rows
+}
+
+/// The environment variables a person may set, and whether each is. A key or token is never shown, only that it is
+/// there.
+fn environment_rows() -> Vec<Row> {
+    const VARS: &[(&str, &str, bool)] = &[
+        ("BLABLADOR_API_KEY", "the key, instead of the keyring", true),
+        ("BLA_NO_UPDATE_CHECK", "no update check at the start", false),
+        ("BLA_NO_AUTO_UPDATE", "no automatic update", false),
+        ("BLA_TELEGRAM_TOKEN", "the Telegram bot's token", true),
+        ("BLA_PLUGIN_DEBUG", "log what external plugins say", false),
+    ];
+    VARS.iter()
+        .map(|(name, what, secret)| {
+            let value = match std::env::var(name) {
+                Ok(v) if !v.is_empty() && *secret => "set".to_string(),
+                Ok(v) if !v.is_empty() => v,
+                _ => "not set".to_string(),
+            };
+            Row::Note(format!("{name:<20} {value} · {what}"))
+        })
+        .collect()
 }
 
 /// Step counts as options, labelled with the number itself.
@@ -641,14 +848,15 @@ fn session_lines(session: &str, most: usize) -> Vec<Row> {
 /// fixed things and breaks the moment there can be hundreds — it runs off the screen and what is past the
 /// edge cannot be reached. A column always works: the arrows move down it, the one you are on shows its
 /// detail, `k` stops it, and Enter goes to it.
-pub fn job_tabs(jobs: Option<&str>, output: &dyn Fn(usize) -> Option<String>) -> Vec<crate::picker::Tab> {
+/// `here`: this conversation's session and folder, which decide what the Work tab shows first.
+pub fn job_tabs(jobs: Option<&str>, output: &dyn Fn(usize) -> Option<String>, here: (&str, &std::path::Path)) -> Vec<crate::picker::Tab> {
     vec![
         crate::picker::Tab::new("All", agent_sections(jobs)),
         // Running first and finished under it: what is still going is what you came to look at, and what has
         // ended is history you may still want to read. Mixed together, the one you want is wherever it
         // happens to fall.
         crate::picker::Tab::new(
-            "Commands",
+            "Commands and timers",
             vec![("Running".into(), command_entries(jobs, output, true)), ("Finished".into(), command_entries(jobs, output, false))],
         ),
         // The same shape as the commands: what is working first, what is idle or finished under it. Retired
@@ -670,7 +878,130 @@ pub fn job_tabs(jobs: Option<&str>, output: &dyn Fn(usize) -> Option<String>) ->
                 crate::picker::View { name: "Retired".into(), periods: vec![vec![(String::new(), agent_entries(Shown::Retired))]], opens: None, kills: None },
             ],
         },
+        // bla's own long work, each in a process of its own: what it is doing is its plan, not a log.
+        crate::picker::Tab::new(
+            "Teams and audits",
+            vec![("Running".into(), team_entries(jobs, output, true)), ("Finished".into(), team_entries(jobs, output, false))],
+        ),
+        // What bla keeps of each piece of work, finished or not: open one to read its conversation, or delete it. This
+        // session's first, then this project's (its team ledger among them), then every project's, the way `bla -r`
+        // lists conversations: everything at once buried the one you came for.
+        crate::picker::Tab {
+            name: "Work".into(),
+            views: [Scope::Session, Scope::Project, Scope::All]
+                .into_iter()
+                .map(|scope| crate::picker::View {
+                    name: scope.name().into(),
+                    periods: vec![vec![(String::new(), work_entries(scope, here))]],
+                    opens: None,
+                    kills: None,
+                })
+                .collect(),
+        },
     ]
+}
+
+/// Which work the Work tab shows.
+#[derive(Clone, Copy, PartialEq)]
+enum Scope {
+    Session,
+    Project,
+    All,
+}
+
+impl Scope {
+    fn name(self) -> &'static str {
+        match self {
+            Scope::Session => "This session",
+            Scope::Project => "This project",
+            Scope::All => "All projects",
+        }
+    }
+}
+
+/// The Work tab: one entry per work folder, newest first, of this session, this project or all of them, by the
+/// conversation that made it — or, for a team ledger, by the project it is about. Enter shows that conversation; k
+/// deletes the folder.
+///
+/// "This session" is decided by what each folder records, never by this process's job table: after /new or /resume the
+/// table still holds the jobs the earlier session started here, and the session's own work is what is meant.
+fn work_entries(scope: Scope, (session, cwd): (&str, &std::path::Path)) -> Vec<Row> {
+    let folders: std::collections::HashMap<String, String> = crate::session::Session::list().into_iter().map(|s| (s.id, s.cwd)).collect();
+    let project = crate::picker::project_of(cwd);
+    let items: Vec<crate::work::Item> = crate::work::items()
+        .into_iter()
+        .filter(|i| match scope {
+            Scope::All => true,
+            Scope::Session => i.session.as_deref() == Some(session),
+            Scope::Project => {
+                i.session.as_ref().and_then(|s| folders.get(s)).is_some_and(|f| crate::picker::project_of(std::path::Path::new(f)) == project)
+                    || i.project.as_deref().is_some_and(|p| crate::picker::project_of(p) == project)
+            }
+        })
+        .collect();
+    if items.is_empty() {
+        return vec![Row::Note(match scope {
+            Scope::Session => "Nothing kept by this session. → shows this project's, and every project's after it.",
+            Scope::Project => "Nothing kept in this project. → shows every project's.",
+            Scope::All => "Nothing kept yet. Teams, audits and recipes that keep files, such as /proof, put them here.",
+        }.into())];
+    }
+    items
+        .into_iter()
+        .map(|i| {
+            let mut detail = vec![format!("{}", i.dir.display())];
+            // A team's plan only — each unit and its state, a line each, and what was spent. Its summary and board are in
+            // the conversation Enter opens; all of it here made one item fill the page.
+            if i.kind == "team" {
+                let status = crate::team::status_text(&i.dir);
+                let mut shown = 0;
+                for line in status.lines().filter(|l| !l.trim().is_empty()) {
+                    detail.push(format!("  {}", crate::util::clip(line.trim(), 90)));
+                    shown += 1;
+                    if line.contains("requests spent") || shown >= 10 {
+                        break;
+                    }
+                }
+                // Its sub-teams, each under the one it works for, with the work folders of those whose recipe keeps work.
+                detail.extend(crate::team::tree_lines(&i.dir).into_iter().take(12).map(|l| format!("  {}", crate::util::clip(&l, 110))));
+            }
+            // A ledger: what its newest records say, the goal under each.
+            if i.kind == crate::work::LEDGER {
+                detail.extend(crate::team::ledger::shown(&i.dir, 6).into_iter().map(|l| format!("  {l}")));
+                detail.push(String::new());
+                detail.push("Teams add to it when they end. k deletes the whole ledger.".into());
+                return ledger_row(scope, i, detail);
+            }
+            detail.push(String::new());
+            detail.push(match (&i.session, i.running) {
+                (Some(s), true) => format!("Running. Enter shows its conversation ({s}); stop it under Teams and audits before deleting it."),
+                (None, true) => "Running: stop it under Teams and audits before deleting it.".into(),
+                (Some(s), _) => format!("Enter shows its conversation; ↑ main on the strip comes back. /resume {s} takes it up. k deletes it."),
+                (None, _) => "k deletes it.".into(),
+            });
+            // Across projects, where each one was done.
+            let place = match (scope, i.session.as_ref().and_then(|s| folders.get(s))) {
+                (Scope::All, Some(folder)) => format!("  ·  {}", crate::util::display_path(&crate::util::home(), std::path::Path::new(folder))),
+                _ => String::new(),
+            };
+            // With the folder in the row the title gives way, so the folder still shows on a narrow screen.
+            let title = crate::util::clip(&i.title, if place.is_empty() { 50 } else { 28 });
+            Row::Entry { id: format!("work:{}", i.dir.display()), label: format!("{:<7} {title}{place}  ·  {}", i.kind, i.state), detail }
+        })
+        .collect()
+}
+
+/// A team ledger's row: about a project, so its title is the project, and it has no conversation to open.
+fn ledger_row(scope: Scope, i: crate::work::Item, detail: Vec<String>) -> Row {
+    let title = crate::util::clip(&i.title, if scope == Scope::All { 50 } else { 40 });
+    Row::Entry { id: format!("work:{}", i.dir.display()), label: format!("{:<7} {title}  ·  {}", i.kind, i.state), detail }
+}
+
+/// Teams and audits, running or finished: each one's task, and what it has done so far.
+fn team_entries(jobs: Option<&str>, output: &dyn Fn(usize) -> Option<String>, running: bool) -> Vec<Row> {
+    let sorts = [crate::jobs::Sort::Team.label(), crate::jobs::Sort::Audit.label()];
+    let empty = if running { "No team or audit running. Type /swarm with a task to ask for a team, or /audit for an audit." } else { "Nothing has finished yet." };
+    job_entries(jobs, output, running, &sorts, "Task", empty)
 }
 
 /// Which agents a page is for.
@@ -690,13 +1021,20 @@ const OUTPUT_LINES: usize = 20;
 
 /// One entry per background command, newest last, with what it is and what it has written.
 fn command_entries(jobs: Option<&str>, output: &dyn Fn(usize) -> Option<String>, running: bool) -> Vec<Row> {
+    let sorts = [crate::jobs::Sort::Shell.label(), crate::jobs::Sort::Timer.label()];
+    let empty = if running { "Nothing running. bash with run_in_background starts one; /cron sets a timer." } else { "Nothing has finished yet." };
+    job_entries(jobs, output, running, &sorts, "Command", empty)
+}
+
+/// One entry per job of the given sorts, running or finished, newest last: what it is (`heading`) and what it wrote.
+fn job_entries(jobs: Option<&str>, output: &dyn Fn(usize) -> Option<String>, running: bool, sorts: &[&str], heading: &str, empty: &str) -> Vec<Row> {
     let mut rows = Vec::new();
     for line in jobs.unwrap_or_default().lines() {
         let fields: Vec<&str> = line.split("  ").map(str::trim).filter(|f| !f.is_empty()).collect();
         let Some(id) = fields.first().and_then(|n| n.parse::<usize>().ok()) else { continue };
         let name = fields.get(1).copied().unwrap_or("job");
         let sort = fields.get(2).copied().unwrap_or_default();
-        if sort == crate::jobs::Sort::Agent.label() {
+        if !sorts.contains(&sort) {
             continue;
         }
         let status = fields.get(3).copied().unwrap_or_default();
@@ -707,7 +1045,7 @@ fn command_entries(jobs: Option<&str>, output: &dyn Fn(usize) -> Option<String>,
         // Two parts, said so: what was run, and what it wrote. A command can be a hundred lines of shell —
         // putting it in the heading makes the heading unreadable and tells you nothing at a glance, and
         // running it into the output leaves you unable to tell which is which.
-        let mut detail = vec!["Command".to_string()];
+        let mut detail = vec![heading.to_string()];
         detail.extend(what.lines().take(COMMAND_LINES).map(|l| format!("  {}", crate::util::clip(l, 200))));
         if what.lines().count() > COMMAND_LINES {
             detail.push(format!("  … {} more lines", what.lines().count() - COMMAND_LINES));
@@ -725,9 +1063,7 @@ fn command_entries(jobs: Option<&str>, output: &dyn Fn(usize) -> Option<String>,
         rows.push(Row::Entry { id: format!("job:{id}"), label: format!("{id}  {}  ·  {status}", crate::util::clip(name, 40)), detail });
     }
     if rows.is_empty() {
-        rows.push(Row::Note(
-            if running { "Nothing running. bash with run_in_background starts one." } else { "Nothing has finished yet." }.into(),
-        ));
+        rows.push(Row::Note(empty.into()));
     }
     rows
 }
@@ -804,7 +1140,7 @@ pub fn build(agent: &Agent, settings: &Settings, output: u64, permissions: &str)
     let periods = |make: &dyn Fn(Option<i64>) -> Sections| crate::stats::PERIODS.iter().map(|(_, days)| make(*days)).collect::<Vec<_>>();
     Panel::tabbed("bla", vec![
         Tab::new("Status", session_sections(agent, settings, output, permissions)),
-        Tab::new("Config", config_sections(agent, settings)),
+        config_tab(agent, settings),
         Tab { name: "Usage".into(), views: vec![View { name: String::new(), periods: periods(&|d| usage_sections(&stats, d, agent, output)), opens: None, kills: None }] },
         Tab {
             name: "Stats".into(),
@@ -816,9 +1152,455 @@ pub fn build(agent: &Agent, settings: &Settings, output: u64, permissions: &str)
     ])
 }
 
+
+/// `/memory`: what the apps and bla remember about the user, one entry each. `k` forgets one, asked twice; the last
+/// entry forgets everything, in the apps too, asked twice as well.
+pub fn memory_page(store: &crate::plugins::memory::Store) -> crate::picker::Panel {
+    use crate::picker::Panel;
+    let mut rows: Vec<Row> = Vec::new();
+    match store.list() {
+        Ok(facts) if facts.is_empty() => rows.push(Row::Note("Nothing remembered yet.".into())),
+        Ok(facts) => {
+            for f in facts {
+                rows.push(Row::Entry {
+                    id: format!("memory:{}", f.id),
+                    label: crate::util::clip(&f.text.replace('\n', " "), 90).to_string(),
+                    detail: vec![f.text.clone(), String::new(), "k forgets it, in the apps too (asked twice).".into()],
+                });
+            }
+            rows.push(Row::Entry {
+                id: "memory-all:".into(),
+                label: "Forget everything".into(),
+                detail: vec!["Every memory, in the apps too. The chats themselves are deleted in the apps, in Settings.".into(), "k forgets them all (asked twice).".into()],
+            });
+        }
+        Err(e) => rows.push(Row::Note(format!("The memory could not be read: {e}"))),
+    }
+    let mut page = Panel::simple("Memory", vec![(format!("Shared with {}", store.place()), rows)]);
+    page.focus = crate::picker::Focus::Body;
+    page
+}
+
+/// `/plugins`: what extends bla here, one tab each — packages, plugins, skills and recipes, agent types, MCP servers,
+/// hooks. Enter turns an item on or off (for new chats); `k` uninstalls a package. `/skills`, `/agents` and `/mcp` open
+/// their tab. The model provider and the permission checks cannot be turned off here.
+pub fn plugins_page(agent: &Agent, settings: &Settings) -> crate::picker::Panel {
+    use crate::picker::{Panel, Tab};
+    let cwd = &agent.session.cwd;
+    let on_off = |off: bool| if off { "off" } else { "on" };
+    let clipped = |t: &str| crate::util::clip(t, 60).to_string();
+
+    let mut packages: Vec<Row> = crate::packages::installed()
+        .into_iter()
+        .map(|p| {
+            let off = settings.packages.disabled.contains(&p.name);
+            let mut detail = vec![p.description.clone(), String::new()];
+            detail.extend(crate::packages::describe(&p.dir));
+            detail.push(String::new());
+            detail.push(format!("From {}", p.source.clone().unwrap_or_else(|| "a folder put there by hand".into())));
+            detail.push(format!("In {}", p.dir.display()));
+            detail.push("Enter turns it on or off for new chats; k uninstalls it.".into());
+            Row::Entry { id: format!("package:{}", p.name), label: format!("{:<20} {}  ·  {}", p.name, clipped(&p.description), on_off(off)), detail }
+        })
+        .collect();
+    if packages.is_empty() {
+        packages.push(Row::Note("No packages. /plugins install SOURCE installs one: a GitHub owner/repo, a git URL, or a folder.".into()));
+    }
+
+    const FIXED: [&str; 2] = ["openai", "permissions"];
+    let loaded: Vec<String> = agent.host.plugins.iter().map(|p| p.name().to_string()).collect();
+    let mut plugins: Vec<Row> = crate::plugins::BUILT_IN
+        .iter()
+        .map(|(name, description)| (name.to_string(), description.to_string()))
+        .chain(settings.plugins.external.iter().map(|e| (e.name.clone(), e.description.clone())))
+        .chain(crate::plugins::external::manifests(&crate::packages::dir()).into_iter().map(|(n, d, ..)| (n, d)))
+        .map(|(name, description)| {
+            // A loaded plugin describes itself; one that is off has the catalogue's line.
+            let description = agent.host.plugins.iter().find(|p| p.name() == name).map(|p| p.description().to_string()).unwrap_or(description);
+            let fixed = FIXED.contains(&name.as_str());
+            let off = settings.plugins.disabled.contains(&name);
+            // The row says what new chats get, which is what Enter changes. Showing "on" because this chat loaded it made
+            // Enter look as if it did nothing.
+            let state = if fixed { "always on".to_string() } else { on_off(off).to_string() };
+            let mut detail = vec![description.clone(), String::new()];
+            detail.push(if fixed { "It cannot be turned off here.".into() } else { "Enter turns it on or off for new chats.".into() });
+            if !fixed && loaded.contains(&name) == off {
+                detail.push(format!("This chat still has it {}.", if off { "on" } else { "off" }));
+            }
+            Row::Entry {
+                id: format!("{}:{name}", if fixed { "fixed" } else { "plugin" }),
+                label: format!("{name:<14} {}  ·  {state}", clipped(&description)),
+                detail,
+            }
+        })
+        .collect();
+    plugins.dedup_by(|a, b| matches!((a, b), (Row::Entry { id: x, .. }, Row::Entry { id: y, .. }) if x == y));
+
+    let (own, dirs) = crate::plugins::skills::Skills::default_dirs(cwd, settings.project_trusted);
+    let catalog = crate::recipe::catalog(&own, &dirs, cwd, settings.project_trusted);
+    let mut skills: Vec<Row> = catalog
+        .entries
+        .iter()
+        .map(|e| {
+            let off = !e.built_in && settings.skills.disabled.contains(&e.name);
+            let kind = if e.recipe.is_some() { "recipe" } else { "skill " };
+            let mut detail = vec![e.description.clone(), String::new()];
+            if let Some(r) = &e.recipe {
+                if !r.plugins.is_empty() {
+                    detail.push(format!("Needs the plugins {}", r.plugins.join(", ")));
+                }
+                if !r.uses.is_empty() {
+                    detail.push(format!("Loads {} with it", r.uses.join(", ")));
+                }
+                if r.work {
+                    detail.push("Keeps a work folder for each piece of work".into());
+                }
+                detail.extend(r.team_lines());
+                if r.origin.is_package() {
+                    detail.push(format!("It is {}", r.origin.words()));
+                }
+            }
+            detail.push(match &e.dir {
+                Some(d) => format!("In {}", d.display()),
+                None if e.built_in => "Built into bla".into(),
+                None => "From a package's commands, or a recipe file from before".into(),
+            });
+            detail.push(if e.built_in { "Built in: it cannot be turned off.".into() } else { "Enter turns it on or off for new chats.".into() });
+            Row::Entry {
+                id: format!("{}:{}", if e.built_in { "fixed" } else { "skill" }, e.name),
+                label: format!("{:<20} {kind}  {}  ·  {}", e.name, clipped(&e.description), if e.built_in { "built in" } else { on_off(off) }),
+                detail,
+            }
+        })
+        .collect();
+    skills.extend(catalog.problems.iter().map(|p| Row::Note(format!("not loaded: {p}"))));
+    skills.extend(catalog.notes.iter().map(|n| Row::Note(n.clone())));
+
+    let (types, problems) = crate::agent_type::all_with_problems(cwd, settings.project_trusted);
+    let mut agent_types: Vec<Row> = types
+        .iter()
+        .filter(|t| t.name != "member")
+        .map(|t| {
+            let built = t.source == "built-in";
+            let off = !built && settings.agent_types.disabled.contains(&t.name);
+            let mut detail = vec![t.description.clone(), String::new()];
+            detail.push(format!("Permissions: {}", may(&t.mode)));
+            detail.push(format!("Tools: {}", tools_of(t)));
+            detail.push(format!("Model: {}", t.model.clone().unwrap_or_else(|| "the conversation's".into())));
+            detail.extend(t.notes.iter().map(|n| format!("Changed for bla: {n}")));
+            detail.push(if built { "Built in: it cannot be turned off.".into() } else { format!("File: {}. Enter turns it on or off.", t.source) });
+            Row::Entry {
+                id: format!("{}:{}", if built { "fixed" } else { "agent-type" }, t.name),
+                label: format!("{:<12} {}  ·  {}", t.name, clipped(&t.description), if built { "built in" } else { on_off(off) }),
+                detail,
+            }
+        })
+        .collect();
+    agent_types.extend(problems.into_iter().map(|p| Row::Note(format!("not loaded: {p}"))));
+
+    let mut files = vec![crate::util::bla_home().join("mcp.json")];
+    files.extend(crate::packages::enabled(&settings.packages.disabled).into_iter().map(|p| p.dir.join(".mcp.json")));
+    if settings.project_trusted {
+        files.push(crate::config::config_root(cwd).join(".mcp.json"));
+    }
+    let mut mcp: Vec<Row> = Vec::new();
+    for file in &files {
+        for server in crate::plugins::mcp::read_config(file).unwrap_or_default() {
+            let off = settings.mcp_servers.disabled.contains(&server.name);
+            mcp.push(Row::Entry {
+                id: format!("mcp:{}", server.name),
+                label: format!("{:<20} {}  ·  {}", server.name, crate::util::display_path(&crate::util::home(), file), on_off(off)),
+                detail: vec![format!("From {}", file.display()), "Enter turns it on or off for new chats.".into()],
+            });
+        }
+    }
+    if mcp.is_empty() {
+        mcp.push(Row::Note("No MCP servers. /mcp add safari, or edit ~/.bla/mcp.json, or install a package that has one.".into()));
+    }
+
+    let mut hooks: Vec<Row> = Vec::new();
+    let package_hooks = crate::packages::hooks(&crate::packages::enabled(&settings.packages.disabled));
+    for (from, map) in [("settings.json", &settings.hooks), ("a package", &package_hooks)] {
+        for (event, groups) in map.as_object().into_iter().flatten() {
+            for group in groups.as_array().into_iter().flatten() {
+                for h in group["hooks"].as_array().into_iter().flatten() {
+                    let matcher = group["matcher"].as_str().filter(|m| !m.is_empty()).map(|m| format!(" ({m})")).unwrap_or_default();
+                    hooks.push(Row::Note(format!("{event}{matcher}: `{}`  ·  from {from}", h["command"].as_str().unwrap_or("?"))));
+                }
+            }
+        }
+    }
+    if hooks.is_empty() {
+        hooks.push(Row::Note("No hooks.".into()));
+    }
+    hooks.push(Row::Note("Edited in settings.json (\"hooks\"); a package's go on and off with the package.".into()));
+
+    let mut page = Panel::tabbed(
+        "Plugins",
+        vec![
+            Tab::new("Packages", vec![(String::new(), packages)]),
+            Tab::new("Plugins", vec![(String::new(), plugins)]),
+            Tab::new("Skills and recipes", vec![(String::new(), skills)]),
+            Tab::new("Agent types", vec![(String::new(), agent_types)]),
+            Tab::new("MCP servers", vec![(String::new(), mcp)]),
+            Tab::new("Hooks", vec![(String::new(), hooks)]),
+        ],
+    );
+    page.notice = "Changes here apply to new chats.".into();
+    page
+}
+
+/// `/agents`: the agent types, grouped by where they come from, one line each; the one you are on says what it
+/// may do, which tools it sees, which model it uses and where its file is.
+pub fn agent_types_page(cwd: &std::path::Path, project_trusted: bool) -> crate::picker::Panel {
+    use crate::picker::{Panel, Row};
+    let (types, problems) = crate::agent_type::all_with_problems(cwd, project_trusted);
+    let home = crate::util::bla_home().join("agent-types");
+    let entry = |t: &crate::agent_type::AgentType| {
+        // The first sentence is the line; the rest of the description, if any, opens the detail under it.
+        let first = t.description.split_inclusive(". ").next().unwrap_or(&t.description);
+        let rest = t.description[first.len()..].trim();
+        let first = first.trim().trim_end_matches('.');
+        let mut detail = if rest.is_empty() { Vec::new() } else { vec![rest.to_string(), String::new()] };
+        detail.push(format!("Permissions: {}", may(&t.mode)));
+        detail.push(format!("Tools: {}", tools_of(t)));
+        detail.push(format!("Model: {}", t.model.clone().unwrap_or_else(|| "the conversation's".into())));
+        detail.push(format!(
+            "Started: {}",
+            match t.name.as_str() {
+                "worker" | "planner" => "by a team (/swarm), not by the agent tool",
+                _ => "by the agent tool, when the model asks for this type",
+            }
+        ));
+        if t.source != "built-in" {
+            detail.push(format!("File: {}", t.source));
+        }
+        Row::Entry { id: format!("type:{}", t.name), label: format!("{:<12}{first}", t.name), detail }
+    };
+    // `member` is kept only so a conversation from before teams can be woken as it was: not a type to choose.
+    let shown: Vec<&crate::agent_type::AgentType> = types.iter().filter(|t| t.name != "member").collect();
+    let built: Vec<Row> = shown.iter().filter(|t| t.source == "built-in").map(|t| entry(t)).collect();
+    let yours: Vec<Row> = shown.iter().filter(|t| std::path::Path::new(&t.source).starts_with(&home)).map(|t| entry(t)).collect();
+    let project: Vec<Row> =
+        shown.iter().filter(|t| t.source != "built-in" && !std::path::Path::new(&t.source).starts_with(&home)).map(|t| entry(t)).collect();
+    let mut sections = vec![("Built in".to_string(), built)];
+    sections.push((
+        format!("Yours · {}", with_tilde(&home)),
+        if yours.is_empty() { vec![Row::Note("none yet".into())] } else { yours },
+    ));
+    let in_project = crate::config::config_root(cwd).join(".bla").join("agent-types");
+    if !project.is_empty() {
+        sections.push(("This project · .bla/agent-types".into(), project));
+    } else if !project_trusted && in_project.is_dir() {
+        sections.push((
+            "This project · .bla/agent-types".into(),
+            vec![Row::Note("not loaded: this project is not trusted (/permissions trust)".into())],
+        ));
+    }
+    if !problems.is_empty() {
+        sections.push(("Not loaded".into(), problems.into_iter().map(Row::Note).collect()));
+    }
+    sections.push((
+        "Add one".into(),
+        vec![
+            Row::Note(format!("A Markdown file in {} or a trusted project's .bla/agent-types/:", with_tilde(&home))),
+            Row::Note("---  name, description, mode, tools, disallowedTools, model  ---  then its instructions".into()),
+        ],
+    ));
+    let mut page = Panel::simple("Agent types", sections);
+    // A list to move through: it opens on the first type, explained, rather than on a tab bar it does not have.
+    page.focus = crate::picker::Focus::Body;
+    page.read_only = true;
+    page
+}
+
+/// A path under the home folder written from `~`, as people type it.
+fn with_tilde(path: &std::path::Path) -> String {
+    match path.strip_prefix(crate::util::home()) {
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => path.display().to_string(),
+    }
+}
+
+/// A permission mode, as what it lets the agent do.
+fn may(mode: &str) -> &'static str {
+    match crate::plugins::permissions::Mode::parse(mode) {
+        _ if mode.trim().is_empty() => "whatever mode the one starting it gives it",
+        Some(crate::plugins::permissions::Mode::Plan) => "read only: changes nothing",
+        Some(crate::plugins::permissions::Mode::Careful) => "asks before every change",
+        Some(crate::plugins::permissions::Mode::Default) => "changes files in the project; asks before anything outside it",
+        Some(crate::plugins::permissions::Mode::Yolo) => "anything, without asking",
+        None => "an unknown mode; it runs as the conversation does",
+    }
+}
+
+/// Which tools a type sees, said as a person would.
+fn tools_of(t: &crate::agent_type::AgentType) -> String {
+    match (&t.tools, t.disallowed.is_empty()) {
+        (Some(only), _) => format!("only {}", only.join(", ")),
+        (None, true) => "all of the conversation's".into(),
+        (None, false) => format!("all of the conversation's except {}", t.disallowed.join(", ")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Team models row offers auto, this chat's model alone, and the list set now; each writes a list.
+    #[test]
+    fn the_team_models_row_writes_a_list() {
+        let set = vec!["a".to_string(), "b".to_string()];
+        let options = team_models_options("m", &set);
+        assert_eq!(options, [("auto".to_string(), json!([])), ("m".to_string(), json!(["m"])), ("a, b".to_string(), json!(["a", "b"]))]);
+        assert_eq!(team_models_options("m", &["m".to_string()]).len(), 2, "this chat's model alone is offered once");
+        assert_eq!((team_models_words(&[]), team_models_words(&set)), ("auto".to_string(), "a, b".to_string()));
+    }
+
+    /// What /agents draws in a terminal: a page grouped by where each type comes from, one line per type, and the
+    /// details only under the one the cursor is on.
+    fn draw(panel: crate::picker::Panel, w: u16, h: u16, keys: &[ratatui::crossterm::event::KeyCode]) -> String {
+        let mut d = crate::picker::Dialog::panel(panel);
+        for k in keys {
+            d.key((*k).into());
+        }
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        terminal.draw(|frame| d.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        (0..h).map(|y| (0..w).map(|x| buffer[(x, y)].symbol().to_string()).collect::<String>().trim_end().to_string()).collect::<Vec<_>>().join("\n")
+    }
+
+    /// The Work tab opens on this session's work; this project's and every project's are a view away, like `bla -r`.
+    #[test]
+    fn work_is_this_sessions_first_then_this_projects_then_all() {
+        let home = crate::util::bla_home();
+        let tag = crate::util::random_hex(6);
+        let here = std::env::temp_dir().join(format!("bla-work-here-{tag}"));
+        let elsewhere = std::env::temp_dir().join(format!("bla-work-elsewhere-{tag}"));
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let sessions = home.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let (mine, sibling, other) = ("20261217-100000-aaa001".to_string(), "20261217-100000-aaa002".to_string(), "20261217-100000-aaa003".to_string());
+        for (id, cwd) in [(&mine, &here), (&sibling, &here), (&other, &elsewhere)] {
+            std::fs::write(sessions.join(format!("{id}.jsonl")), format!("{{\"type\":\"meta\",\"cwd\":{:?}}}\n", cwd.display().to_string())).unwrap();
+        }
+        let mut dirs = Vec::new();
+        for (name, session) in [("mine", &mine), ("sibling", &sibling), ("other", &other)] {
+            let dir = home.join("work").join("paper").join(format!("{name}-{tag}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("conversation.json"), format!("{{\"session\":\"{session}\"}}")).unwrap();
+            dirs.push(dir);
+        }
+        let shown = |scope| -> Vec<String> {
+            work_entries(scope, (&mine, &here))
+                .into_iter()
+                .filter_map(|r| match r {
+                    Row::Entry { id, .. } if id.contains(&tag) => Some(id.rsplit('/').next().unwrap_or_default().to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(shown(Scope::Session), [format!("mine-{tag}")]);
+        let mut project = shown(Scope::Project);
+        project.sort();
+        assert_eq!(project, [format!("mine-{tag}"), format!("sibling-{tag}")]);
+        assert_eq!(shown(Scope::All).len(), 3);
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        for id in [mine, sibling, other] {
+            let _ = std::fs::remove_file(sessions.join(format!("{id}.jsonl")));
+        }
+    }
+
+    /// After /new or /resume in the same process, "This session" is the new session's work only. The earlier session's
+    /// team (still in this process's job table), its proof project and its recipe's folder each record that session, so
+    /// they stay with it; this project's view still has them, and a team ledger is listed there too, never under a
+    /// session.
+    #[test]
+    fn this_session_after_new_shows_only_the_new_session_s_work() {
+        let home = crate::util::bla_home();
+        let tag = crate::util::random_hex(6);
+        let here = std::env::temp_dir().join(format!("bla-work-new-{tag}"));
+        std::fs::create_dir_all(&here).unwrap();
+        let sessions = home.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        // Two conversations had one after the other in this process: a conversation's agent id is its session id.
+        let (before, after) = (format!("20261217-110000-{tag}a"), format!("20261217-110000-{tag}b"));
+        for id in [&before, &after] {
+            std::fs::write(sessions.join(format!("{id}.jsonl")), format!("{{\"type\":\"meta\",\"cwd\":{:?}}}\n", here.display().to_string())).unwrap();
+            let mut agent = crate::registry::Agent::new(id, crate::registry::Kind::Session, None, "", "alias-code");
+            agent.session = Some(id.clone());
+            crate::registry::write(&agent);
+        }
+        let team = home.join("work").join("team").join(format!("team-{tag}"));
+        std::fs::create_dir_all(&team).unwrap();
+        std::fs::write(team.join("owner"), &before).unwrap();
+        std::fs::write(team.join("title"), "fix the parser").unwrap();
+        // Still running, as a team the earlier session started is after /new: this test's own pid.
+        std::fs::write(team.join("pid"), std::process::id().to_string()).unwrap();
+        let proof = home.join("work").join("proof").join(format!("proof-{tag}"));
+        std::fs::create_dir_all(&proof).unwrap();
+        std::fs::write(proof.join("project.json"), format!("{{\"title\":\"two add\",\"session\":\"{before}\"}}")).unwrap();
+        let recipe = home.join("work").join("paper").join(format!("paper-{tag}"));
+        std::fs::create_dir_all(&recipe).unwrap();
+        std::fs::write(recipe.join("conversation.json"), format!("{{\"session\":\"{before}\"}}")).unwrap();
+        let ledger = crate::team::ledger::path_for(&here);
+        std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+        let record = crate::team::ledger::Record { unit: "parser".into(), project: crate::config::project_root(&here).to_string_lossy().into_owned(), ..Default::default() };
+        std::fs::write(&ledger, serde_json::to_string(&record).unwrap() + "\n").unwrap();
+
+        let shown = |scope, session: &str| -> Vec<String> {
+            work_entries(scope, (session, &here))
+                .into_iter()
+                .filter_map(|r| match r {
+                    Row::Entry { id, .. } if id.contains(&tag) || id.contains(&*ledger.to_string_lossy()) => Some(id),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert!(shown(Scope::Session, &after).is_empty(), "the new session has kept nothing yet");
+        assert_eq!(shown(Scope::Session, &before).len(), 3, "the earlier session's team, proof and recipe folder are its own");
+        let project = shown(Scope::Project, &after);
+        assert_eq!(project.len(), 4, "this project's view has them all, and the ledger: {project:?}");
+        assert!(project.iter().any(|id| id.ends_with(".jsonl")));
+        let empty = work_entries(Scope::Session, (&after, &here));
+        assert!(matches!(&empty[..], [Row::Note(n)] if n.starts_with("Nothing kept by this session")), "the view says so");
+
+        for d in [team, proof, recipe] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        let _ = std::fs::remove_file(&ledger);
+        for id in [before, after] {
+            let _ = std::fs::remove_file(sessions.join(format!("{id}.jsonl")));
+        }
+    }
+
+    #[test]
+    fn the_agents_page_lists_types_and_explains_the_selected_one() {
+        let cwd = std::env::temp_dir().join(format!("bla-agents-page-{}", crate::util::random_hex(6)));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let screen = draw(agent_types_page(&cwd, false), 100, 30, &[]);
+        if std::env::var_os("BLA_SHOW_PAGE").is_some() {
+            println!("{screen}");
+        }
+        for name in ["explore", "general", "worker", "planner"] {
+            assert_eq!(screen.lines().filter(|l| l.contains(&format!(" {name} "))).count(), 1, "{name} on one line:\n{screen}");
+        }
+        assert!(!screen.contains("member"), "the old swarm's type is not offered:\n{screen}");
+        assert!(screen.contains("Built in") && screen.contains("Yours"), "{screen}");
+        // Only the selected type (the first) explains itself.
+        assert_eq!(screen.matches("Permissions:").count(), 1, "details for one type only:\n{screen}");
+        assert!(screen.contains("asks before every change"), "explore's mode in plain words:\n{screen}");
+        assert!(!screen.contains("Stop") && !screen.contains("Go to"), "no key that does nothing here:\n{screen}");
+        let next = draw(agent_types_page(&cwd, false), 100, 30, &[ratatui::crossterm::event::KeyCode::Down]);
+        if std::env::var_os("BLA_SHOW_PAGE").is_some() {
+            println!("--- after Down ---\n{next}");
+        }
+        assert!(next.contains("changes files in the project"), "general's details once the cursor moves:\n{next}");
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
     use crate::stats::Stats;
 
     /// A shell job gets a page of its own; an agent already has one further down, so it must not get two.

@@ -31,10 +31,11 @@ enum BlaLine: Equatable {
     }
 }
 
-/// `/proof`: theorems proved in Lean 4 by the bundled `bla` (its `proof` plugin), answered in a chat of the app.
+/// `/proof`: theorems proved in Lean 4 by the bundled `bla` (its `/proof` recipe), answered in a chat of the app.
 /// The first `/proof` starts a bla session; every later message in that chat goes to the same session (`bla -r`),
-/// so confirming the statement, "continue" or `/proof paper` are just replies. Lean and Mathlib are installed only
-/// when the user types `/proof setup`, exactly as in the terminal.
+/// so confirming the statement or "continue" are just replies. The app's own words go to bla's: `/proof setup`
+/// installs Lean and Mathlib (`/lean setup`), `/proof status` and `list` report (`/lean`), and `/proof paper` writes a
+/// paper (`/proof-paper`) with the user as its author.
 @MainActor
 final class LeanProof: ObservableObject {
     static let shared = LeanProof()
@@ -90,7 +91,7 @@ final class LeanProof: ObservableObject {
         // The default model (DeepSeek at HZDR) on Blablador: fast for drafting, whatever bla's own settings say.
         if BlabladorAPI.endpoint == BlabladorAPI.defaultEndpoint { arguments += ["-m", BlabladorAPI.defaultModel] }
         if let session = store.conversations.first(where: { $0.id == started.chat })?.blaSession { arguments += ["-r", session] }
-        arguments.append(request)
+        arguments.append(Self.blaRequest(request, author: store.userName))
         let process = Process()
         process.executableURL = bla
         process.arguments = arguments
@@ -99,8 +100,6 @@ final class LeanProof: ObservableObject {
         var environment = ProcessInfo.processInfo.environment
         if !store.apiKey.isEmpty { environment["BLABLADOR_API_KEY"] = store.apiKey }
         environment["BLABLADOR_ENDPOINT"] = BlabladorAPI.endpoint
-        // The person the app greets is the author of a proof's paper.
-        if !store.userName.isEmpty { environment["BLA_AUTHOR_NAME"] = store.userName }
         // Homebrew's and elan's folders: an app started from the Dock has a bare PATH.
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         environment["PATH"] = ["\(home)/.elan/bin", "/opt/homebrew/bin", "/usr/local/bin", "/Library/TeX/texbin", environment["PATH"] ?? "/usr/bin:/bin"].joined(separator: ":")
@@ -132,6 +131,25 @@ final class LeanProof: ObservableObject {
         } catch {
             self.error = error.localizedDescription
             show(finished: true)
+        }
+    }
+
+    /// The app's `/proof` words as bla takes them: `setup` is `/lean setup`, `status` and `list` are `/lean`, and
+    /// `paper` is the `/proof-paper` recipe, told who the author is. Anything else goes as it is.
+    nonisolated static func blaRequest(_ request: String, author: String) -> String {
+        let t = request.trimmingCharacters(in: .whitespaces)
+        guard let rest = ProofCommand.parse(t) else { return t }
+        let parts = rest.split(separator: " ", maxSplits: 1).map(String.init)
+        let more = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
+        switch parts.first ?? "" {
+        case "setup", "install": return "/lean setup"
+        case "status", "list": return "/lean"
+        case "paper":
+            // One line of words: a name with line breaks in it would add lines of its own to what bla is told.
+            let name = author.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
+            let who = name.isEmpty ? "" : "The author is \(name)."
+            return ["/proof-paper", more, who].filter { !$0.isEmpty }.joined(separator: " ")
+        default: return t
         }
     }
 

@@ -55,8 +55,8 @@ Both lookups are gated on the endpoint being Blablador itself (`ChatStore.loadUs
 `BlabladorApi.isBlabladorEndpoint` on Android, `Api::is_blablador` on the
 [desktop](../../desktop/src/api.rs)): a key for another service must never be sent to
 `token.blablador.fz-juelich.de` or `codebase.helmholtz.cloud`. Gate any new Blablador-specific lookup the same
-way. The address is the fixed `TOKEN_GENERATOR` in the desktop app and in [bla](../../cli/src/plugins/proof.rs)
-rather than whatever an environment variable overrides it to: that override exists for the key handoff, which
+way. The address is the fixed `TOKEN_GENERATOR` in the desktop app rather than whatever an environment variable
+overrides it to: that override exists for the key handoff, which
 runs before there is a key, and must not redirect a request that carries one. A failed refresh preserves a
 known name. Switching key or endpoint clears it. Apple retries a missing name as the app becomes active.
 
@@ -116,7 +116,14 @@ same id. What `BLA_HOME/agents/` adds is everything *about* it.
 | `agents/<id>/artifacts/` | [Results too long to say](../../cli/docs/plugins.md#results-too-long-to-say). Writing is narrow, reading is broad. |
 | `jobs/<root>-<when>-<hex>.log` | A background command's output, written by the child **straight to the file** rather than through a pipe, so a job the user asked to keep carries on after bla exits instead of dying of SIGPIPE when the reader goes. Named per tree and second with a random tail, so two jobs cannot report each other's output. |
 | `left-running.jsonl` | What an earlier session was asked to leave running, so the next one in that folder can say so. A record only — those processes belong to no session now. |
-| `swarms/<id>/` | A swarm's board, per-member logs and state, read live by [swarm_view.rs](../../cli/src/swarm_view.rs). |
+| `work/audit/<id>/`, before that `audits/<id>/` | An [audit](../../cli/src/audit.rs): `state.json`, `running` (the pid while it runs), `owner` (the chat that started it, which alone follows it), `events`, `outputs.jsonl`, the model jobs' logs and the report. Both apps read both places. |
+| `work/proof/<id>/` | The [`/proof` recipe](../../cli/recipes/proof/SKILL.md)'s work: `Statement.lean`, `Attempt.lean`, `notes.md`, a `paper/` from `/proof-paper`, and `conversation.json`. Proof projects from before the recipe (`work/proof/<slug>/` with `project.json`, and `proof/projects/<slug>/`) are still listed, to read. |
+| `proof.json` | Where Lean and Mathlib are, chosen with [`lean_setup`](../../cli/src/plugins/lean.rs): `home`, a `bla-proof` folder inside the one the user named (marked by `.bla-proof`), or `base`, a Mathlib project of theirs used read only. Without it, `BLA_HOME/proof`. |
+| `work/<kind>/<id>/` | One piece of [work](../../cli/src/work.rs): `team/<id>/` a team's folder (below), and `<recipe>/<id>/` a recipe's files with `conversation.json`, the session that made it. The Work tab of `/jobs` lists them. |
+| `work/team/<id>/`, before that `swarms/<id>/` | A [team](../../cli/src/team/mod.rs), run by its own `bla __team run` process. `plan.json` is the plan, written whole and renamed into place by that process alone; the planner's tools append to `requests.jsonl` beside it, which the process applies. `board.jsonl` is the board, one post per line (bla's and the planner's signed with a secret only the team's process and its planner hold), and `logs/` the agents' runs. `owner` names the conversation that gets the summary, `pid` the running process and when it started, and an empty `stop` file asks it to stop. In a git repository `integration/` is the worktree of the branch `swarm/<id>` and `worktrees/<unit>/` each editing unit's; a finished team removes the worktrees and keeps the branch. A sub-team (a unit done by a team running another recipe) lives inside its parent's folder in `teams/<unit>-<random>/`, made by the parent alone, with `spec.json` written once (its starting plan, whose hash the parent passes on the command line). The root team's `leases/<model>/` holds one file per attempt running on that model anywhere in the tree, at most two, each naming its process and when it started. Boards from before teams have no `plan.json`. |
+| `work/ledger/<project key>.jsonl` | A project's [team ledger](../../cli/src/team/ledger.rs): one line per unit, appended by a team's process when it ends — recipe, goal, how it ended, the models it ran on, the check's kind and result, files changed, the commit and whether the project's HEAD had it. The key is the project folder's name and a hash of its path. The Work tab of `/jobs` shows it under the project and deletes it; no agent is given it. |
+| `agent-types/*.md` | The user's [agent types](../../cli/src/agent_type.rs). A trusted project adds `.bla/agent-types/`. A file replaces a built-in of the same name. |
+| `recipes/*.json` | [Recipe](../../cli/src/recipe.rs) files from before recipes were skills; still loaded with every field. A trusted project adds `.bla/recipes/`. New recipes are skills in `skills/`. |
 | `pace.jsonl` | Every rate-limit refusal on this key, so agents sharing it hold off together instead of each spending a request to be refused the same way. |
 
 Deleting any of these loses history, never a conversation. An agent's own id appears in `BLA_AGENT` and its tree's
@@ -176,6 +183,6 @@ Android `deleteEphemeral` and desktop [model::saved](../../desktop/src/model.rs)
 | --- | --- |
 | Apple, Android | Every chat with its attachments and search index, and every memory. Knowledge bases, skills, scheduled tasks, MCP servers and custom instructions are **kept**, and the footer in Settings says so. |
 | [Rust desktop](../../desktop/src/app.rs) | The above, plus knowledge bases, custom instructions, molecular jobs and archives, room scans, plain temporary copies and the `bla_session` log and name file of each chat. The API key and settings stay. The confirmation names what goes. |
-| CLI | `/memory forget all` clears shared facts only. CLI sessions are separate; delete those in the picker. |
+| CLI | The `/memory` window (`k` on "Forget everything", asked twice) clears shared facts only. CLI sessions are separate; delete those in the picker. |
 
 Use isolated fixtures for every one of these paths.

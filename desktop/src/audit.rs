@@ -4,7 +4,8 @@
 //! The audit itself lives in bla (several models hunt, two other families confirm each finding, a judge settles
 //! splits), so the terminal and the app run exactly the same one. bla is found next to the app (the Windows
 //! installer puts bla.exe there; the Mac app has it in Resources), then on the PATH. The app's key and endpoint go
-//! to it in its environment. `/audit stop` stops it after the jobs in flight; `/audit resume` carries it on.
+//! to it in its environment. `/audit stop` stops it after the jobs in flight; `/audit resume` carries it on. Only an
+//! audit this app started is shown or stopped here: one another bla runs is that bla's.
 
 use crate::api::Api;
 use eframe::egui;
@@ -95,7 +96,7 @@ fn render(s: &Shared) -> String {
     if s.stopped {
         out.push_str(&format!(
             "\n\n**Stopped.** Type `/audit resume` to carry on where it stopped{}.",
-            s.id.as_deref().map(|id| format!(" (or `bla audit --resume {id}` in a terminal)")).unwrap_or_default()
+            if s.id.is_some() { " (or `/audit` in bla, in that folder)" } else { "" }
         ));
     }
     if let Some(e) = &s.error {
@@ -127,18 +128,27 @@ fn alive(pid: u32) -> bool {
     probe.unwrap_or(false)
 }
 
-/// The audit running now, wherever it was started (a terminal, another app, before this one was opened): its
-/// folder. One runs at a time.
+/// Every audit folder: bla keeps them in `work/audit`, and kept them in `audits` before.
+fn audit_folders(home: &Path) -> Vec<PathBuf> {
+    [home.join("work").join("audit"), home.join("audits")]
+        .iter()
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flat_map(|e| e.flatten().map(|x| x.path()))
+        .collect()
+}
+
+/// Whether the audit in this folder is running now.
+fn is_running(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("running")).ok().and_then(|t| t.trim().parse::<u32>().ok()).is_some_and(alive)
+}
+
+/// The audit running now, started somewhere else (a terminal, another app): its folder. One runs at a time, and one
+/// another bla runs is not shown or stopped from here.
 pub fn running_elsewhere() -> Option<PathBuf> {
-    let home = bla_home();
-    for e in std::fs::read_dir(home.join("audits")).ok()?.flatten() {
-        let Some(pid) = std::fs::read_to_string(e.path().join("running")).ok().and_then(|t| t.trim().parse::<u32>().ok()) else { continue };
-        if alive(pid) {
-            let state: Value = std::fs::read_to_string(e.path().join("state.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-            return Some(PathBuf::from(state["target"].as_str().unwrap_or_default()));
-        }
-    }
-    None
+    audit_folders(&bla_home()).into_iter().find(|d| is_running(d)).map(|d| {
+        let state: Value = std::fs::read_to_string(d.join("state.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        PathBuf::from(state["target"].as_str().unwrap_or_default())
+    })
 }
 
 /// Where bla keeps its audits: BLA_HOME, else ~/.bla.
@@ -148,12 +158,14 @@ pub(crate) fn bla_home() -> PathBuf {
     })
 }
 
-/// The newest audit that never got to its report, and its folder. Ids start with the date, so the newest sorts last.
+/// The newest stopped audit (never got to its report, and nothing runs it), and its folder. Ids start with the date,
+/// so the newest sorts last.
 fn last_unfinished(home: &Path) -> Option<(String, PathBuf)> {
-    let mut ids: Vec<String> = std::fs::read_dir(home.join("audits")).ok()?.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
-    ids.sort();
-    ids.into_iter().rev().find_map(|id| {
-        let text = std::fs::read_to_string(home.join("audits").join(&id).join("state.json")).ok()?;
+    let mut dirs: Vec<PathBuf> = audit_folders(home).into_iter().filter(|d| !is_running(d)).collect();
+    dirs.sort_by_key(|d| d.file_name().map(|n| n.to_os_string()));
+    dirs.into_iter().rev().find_map(|dir| {
+        let id = dir.file_name()?.to_string_lossy().to_string();
+        let text = std::fs::read_to_string(dir.join("state.json")).ok()?;
         let state: Value = serde_json::from_str(&text).ok()?;
         (state["phase"].as_u64().unwrap_or(0) < 5).then(|| (id, PathBuf::from(state["target"].as_str().unwrap_or_default())))
     })
@@ -217,11 +229,6 @@ impl Audit {
         self.launch(ctx, api, folder, None);
     }
 
-    /// Follows the audit running elsewhere, from its first step to its report.
-    pub fn attach(&mut self, ctx: &egui::Context, api: &Api, folder: PathBuf) {
-        self.launch(ctx, api, folder, Some(String::new()));
-    }
-
     pub fn resume(&mut self, ctx: &egui::Context, api: &Api) {
         let (id, folder) = (self.shared.lock().unwrap().id.clone(), self.folder.clone());
         if let (Some(id), Some(folder)) = (id, folder) {
@@ -246,9 +253,8 @@ impl Audit {
         };
         let mut cmd = Command::new(bla);
         cmd.arg("audit");
-        // Some("") follows the running audit; Some(id) carries that one on.
+        // Some(id) carries that one on.
         match resume.as_deref() {
-            Some("") => cmd.arg("--attach"),
             Some(id) => cmd.args(["--resume", id]),
             None => cmd.arg(&folder),
         };
@@ -312,18 +318,18 @@ impl Audit {
         });
     }
 
-    /// Asks the running audit to stop after the jobs in flight (bla saves after each one), with `bla audit --stop`,
-    /// which reaches it also when this app only follows it; `/audit resume` carries it on.
+    /// Stops this app's own audit the way Ctrl-C does: it finishes the jobs in flight and saves, so `/audit resume`
+    /// carries it on. Windows has no Ctrl-C to send to another process, so there it is ended; bla saves after each
+    /// job, so it resumes from the last one that finished.
     pub fn stop(&self) {
-        let Some(bla) = find_bla() else { return };
-        let mut cmd = Command::new(bla);
-        cmd.args(["audit", "--stop"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let Some(pid) = self.shared.lock().unwrap().pid else { return };
+        #[cfg(unix)]
+        let _ = Command::new("kill").args(["-INT", &pid.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status();
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
+            let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).creation_flags(0x0800_0000).stdout(Stdio::null()).stderr(Stdio::null()).status();
         }
-        let _ = cmd.spawn();
     }
 }
 
@@ -372,6 +378,27 @@ mod tests {
 
         let mut s = Shared { id: Some("a2".into()), ..Default::default() };
         apply(&mut s, r#"{"type":"stopped","id":"a2"}"#);
-        assert!(render(&s).contains("/audit resume") && render(&s).contains("--resume a2"));
+        assert!(render(&s).contains("/audit resume") && render(&s).contains("`/audit` in bla"), "{}", render(&s));
+    }
+
+    /// bla keeps new audits in `work/audit`; ones from before in `audits` are found too, and a running audit is never
+    /// offered to resume.
+    #[test]
+    fn audits_in_both_places_and_no_resume_of_a_running_one() {
+        let home = std::env::temp_dir().join(format!("bla-desktop-audits-{}", std::process::id()));
+        let save = |path: &str, phase: u64, pid: Option<u32>| {
+            let d = home.join(path);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("state.json"), format!(r#"{{"phase":{phase},"target":"/t"}}"#)).unwrap();
+            if let Some(pid) = pid {
+                std::fs::write(d.join("running"), pid.to_string()).unwrap();
+            }
+        };
+        save("audits/20261201-100000-aaaa", 2, None);
+        save("work/audit/20261202-100000-bbbb", 2, None);
+        assert_eq!(last_unfinished(&home).map(|(id, _)| id).as_deref(), Some("20261202-100000-bbbb"));
+        save("work/audit/20261203-100000-cccc", 2, Some(std::process::id()));
+        assert_eq!(last_unfinished(&home).map(|(id, _)| id).as_deref(), Some("20261202-100000-bbbb"), "not the running one");
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

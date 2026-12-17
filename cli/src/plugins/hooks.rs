@@ -35,6 +35,9 @@ pub struct Hooks {
     /// The session a plugin-announced event belongs to. Events from other plugins arrive without one, so the
     /// id and folder of the conversation in hand are remembered when it starts.
     current: Mutex<Option<(String, std::path::PathBuf)>>,
+    /// This conversation's goal, so a `Stop` hook can be told it: a hook that should only check "done" while a goal
+    /// is open could not tell otherwise, and would block every answer to a plain question.
+    goals: Option<crate::plugins::plan::Goals>,
 }
 
 /// The tool's name as Claude Code spells it, so matchers written for it still match.
@@ -52,6 +55,12 @@ fn matches(matcher: &str, tool: &str) -> bool {
         let m = m.trim();
         m.eq_ignore_ascii_case(tool) || util::glob_match(&m.to_lowercase(), &tool.to_lowercase(), false) || (m == "MultiEdit" && tool == "edit")
     })
+}
+
+/// This process's agent id and type, when it is an agent rather than a conversation.
+fn agent_identity() -> Option<(String, String)> {
+    let kind = std::env::var(crate::agent_type::ENV_PROFILE).ok().filter(|k| !k.is_empty())?;
+    Some((crate::registry::self_id()?, kind))
 }
 
 struct Outcome {
@@ -78,7 +87,20 @@ impl Hooks {
                 events.push((event.clone(), hooks));
             }
         }
-        Hooks { events, start_context: Mutex::new(String::new()), stop_active: Mutex::new(false), source: source.to_string(), current: Mutex::new(None) }
+        Hooks {
+            events,
+            start_context: Mutex::new(String::new()),
+            stop_active: Mutex::new(false),
+            source: source.to_string(),
+            current: Mutex::new(None),
+            goals: None,
+        }
+    }
+
+    /// Tells `Stop` hooks this conversation's open goal.
+    pub fn with_goals(mut self, goals: Option<crate::plugins::plan::Goals>) -> Hooks {
+        self.goals = goals;
+        self
     }
 
     pub fn is_empty(&self) -> bool {
@@ -99,7 +121,7 @@ impl Hooks {
     /// of eight. So the split is by event, not by process: what happens to a tool happens in every agent, and
     /// what happens to a conversation happens only in the conversation the user is having.
     fn about_the_conversation(&self) -> bool {
-        crate::registry::self_id().is_none() || std::env::var_os(crate::profile::ENV_PROFILE).is_none()
+        crate::registry::self_id().is_none() || std::env::var_os(crate::agent_type::ENV_PROFILE).is_none()
     }
 
     /// Runs the hooks for an event. Split from `run` so an event announced by another plugin, which has no
@@ -110,6 +132,12 @@ impl Hooks {
         input["session_id"] = json!(session_id);
         input["cwd"] = json!(cwd);
         input["hook_event_name"] = json!(event);
+        // Inside an agent, which one: the same two fields Claude Code passes, so a script can treat a helper
+        // differently from the conversation — and a script written for Claude Code reads them unchanged.
+        if let Some((id, kind)) = agent_identity() {
+            input["agent_id"] = json!(id);
+            input["agent_type"] = json!(kind);
+        }
         let payload = input.to_string();
         let cancel = AtomicBool::new(false);
         for hook in hooks.iter().filter(|h| tool.map(|t| matches(&h.matcher, t)).unwrap_or(true)) {
@@ -253,7 +281,8 @@ impl Plugin for Hooks {
         }
         let active = *self.stop_active.lock().unwrap();
         let last = messages.last().map(|m| m.content.clone()).unwrap_or_default();
-        let outcome = self.run("Stop", None, session, json!({"stop_hook_active": active, "last_assistant_message": last}));
+        let goal = self.goals.as_ref().and_then(|g| g.open());
+        let outcome = self.run("Stop", None, session, json!({"stop_hook_active": active, "last_assistant_message": last, "goal": goal}));
         let reason = outcome.blocked?;
         *self.stop_active.lock().unwrap() = true;
         Some(format!("A stop hook says the task isn't finished: {reason}"))
@@ -279,7 +308,6 @@ mod tests {
         assert_eq!(Hooks::with_source(&config, "startup").source, "startup");
     }
 
-    use super::*;
     use crate::plugins::core_tools::CoreTools;
 
     #[test]
@@ -305,5 +333,26 @@ mod tests {
         let mut text = "hi".to_string();
         hooks.user_prompt(&session, &mut text).unwrap();
         assert!(text.contains("<hook-context>\nextra\n</hook-context>"));
+    }
+
+    /// A `Stop` hook is how a user makes a command decide "done", and it has to know whether a goal is open: without
+    /// that, a hook running the tests would also stop the agent from answering a plain question.
+    #[test]
+    fn a_stop_hook_is_told_the_open_goal() {
+        if cfg!(windows) {
+            return;
+        }
+        let cwd = std::env::temp_dir();
+        let session = Session { id: "s", cwd: &cwd, interactive: false, measured: None, measured_at: 0 };
+        let plan = crate::plugins::plan::Plan::new();
+        let hooks = Hooks::with_source(
+            &json!({"Stop": [{"hooks": [{"command": "grep -q '\"goal\":\"tests pass\"' && { echo 'tests still fail' >&2; exit 2; } || exit 0"}]}]}),
+            "startup",
+        )
+        .with_goals(Some(plan.goals()));
+        assert!(hooks.turn_end(&session, &[]).is_none(), "no goal open: a plain answer may end");
+        plan.goals().start("tests pass");
+        let blocked = hooks.turn_end(&session, &[]).expect("with the goal open, the hook decides");
+        assert!(blocked.contains("tests still fail"), "{blocked}");
     }
 }

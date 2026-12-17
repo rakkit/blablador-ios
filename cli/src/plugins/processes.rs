@@ -58,39 +58,26 @@ impl Plugin for Processes {
                 Some(Ok(CommandResult::Output(crate::audit::USAGE.replace("bla audit", "/audit"))))
             }
             "audit" => Some((|| {
-                let arg = args.trim();
-                if arg == "hide" {
-                    crate::audit::FOLLOWING.store(false, std::sync::atomic::Ordering::Relaxed);
-                    return Ok(CommandResult::Output("Audits no longer show in this chat; /audit attach shows the running one again.".into()));
+                // One at a time. This chat's own is a job: /jobs shows it and k stops it.
+                if jobs::table().is_running("audit") {
+                    return Ok(CommandResult::Output("This chat's audit is running: /jobs shows it, and k there stops it (it saves after the jobs in flight, so it can be resumed).".into()));
                 }
-                if arg == "stop" {
-                    return Ok(CommandResult::Output(match crate::audit::stop_running() {
-                        Some(id) => format!("Stopping audit {id} after the jobs in flight; /audit resume carries it on."),
-                        None => "No audit is running.".into(),
-                    }));
+                // Another bla's audit is that bla's: not shown here, nor stopped from here.
+                if let Some((id, target)) = crate::audit::running() {
+                    return Ok(CommandResult::Output(format!("Another audit is running ({id}, of {target}), started by another bla. Let it finish, or stop it there.")));
                 }
-                // A running audit, from this chat, another one, a terminal or an app, is shown here, not started again:
-                // its steps appear as they come, and each model's answer folded like thinking.
-                if jobs::table().is_running("audit") || crate::audit::running().is_some() {
-                    crate::audit::FOLLOWING.store(true, std::sync::atomic::Ordering::Relaxed);
-                    let what = crate::audit::running().map(|(id, target)| format!(" ({id}, of {target})")).unwrap_or_default();
-                    return Ok(CommandResult::Output(format!("An audit is already running{what}: its steps show here as they come. /audit hide hides it, /audit stop stops it.")));
-                }
-                if arg == "attach" {
-                    return Ok(CommandResult::Output("No audit is running.".into()));
-                }
-                let args = if arg == "resume" {
-                    let (id, target) = crate::audit::last_unfinished().ok_or("There is no stopped audit to carry on.")?;
-                    format!("--resume {id} # {}", target.display())
-                } else {
-                    arg.to_string()
-                };
                 let me = crate::util::own_exe().ok_or("Can't find bla's own program to start the audit from.")?;
                 let quoted = format!("'{}'", me.to_string_lossy().replace('\'', "'\\''"));
-                let id = jobs::table().start_shell(&format!("{quoted} audit {}", args), Some("audit"), &ctx.session.cwd)?;
+                let id = jobs::table().start_shell_as(
+                    &format!("{}={} {quoted} audit {}", crate::audit::OWNER_ENV, crate::audit::token(), audit_args(args, &ctx.session.cwd)),
+                    Some("audit"),
+                    &ctx.session.cwd,
+                    jobs::Sort::Audit,
+                )?;
                 crate::audit::FOLLOWING.store(true, std::sync::atomic::Ordering::Relaxed);
                 Ok(CommandResult::Output(format!(
-                    "The audit runs as job {id}: its steps show here as they come, and what each model answered is folded like thinking (click to show)."
+                    "The audit runs as job {id}: its steps show here as they come, and what each model answered is folded like thinking \
+                     (click to show). /jobs shows it; k there stops it, saving what is done so it can be resumed."
                 )))
             })()),
             _ => None,
@@ -103,4 +90,34 @@ impl Plugin for Processes {
     // silently killed the agents and the dev server the previous one had started, with nothing said and no
     // chance to keep them. Jobs belong to the program, not to one conversation, so they are stopped where the
     // program ends, after the user has been asked (`jobs::table().kill_all()` in main).
+}
+
+/// What `/audit` typed becomes on `bla audit`'s command line, through the shell: a folder whose name has spaces stays one
+/// argument (`/audit ~/My Project`, and `bla audit "~/My Project"`, which arrives the same way), and every word is quoted,
+/// so nothing typed is read as shell.
+fn audit_args(args: &str, cwd: &std::path::Path) -> String {
+    let quote = |w: &str| format!("'{}'", w.replace('\'', "'\\''"));
+    let whole = args.trim();
+    if !whole.is_empty() && !whole.starts_with('-') {
+        let path = crate::util::resolve(cwd, whole);
+        if path.exists() {
+            return quote(&path.to_string_lossy());
+        }
+    }
+    whole.split_whitespace().map(quote).collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    /// A folder with a space in its name is one argument, and nothing typed is run as shell.
+    #[test]
+    fn audit_arguments_keep_spaces_and_are_quoted() {
+        let dir = std::env::temp_dir().join(format!("bla audit {}", crate::util::random_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = std::env::temp_dir();
+        assert_eq!(super::audit_args(&dir.to_string_lossy(), &cwd), format!("'{}'", dir.display()));
+        assert_eq!(super::audit_args("src; rm -rf x", &cwd), "'src;' 'rm' '-rf' 'x'");
+        assert_eq!(super::audit_args("--resume 20261217-x", &cwd), "'--resume' '20261217-x'");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

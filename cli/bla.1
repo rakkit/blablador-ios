@@ -7,8 +7,10 @@ bla \- command-line coding agent for the Helmholtz Blablador AI service
 .RI [ question \&...]
 .br
 .B bla
-.BR login " | " logout " | " sessions " | " plugins " | " trust " | " update " | " swarm
-.RI [ ID ]
+.BR login " | " logout " | " sessions " | " plugins " | " trust " | " update
+.br
+.B bla swarm
+.RI [ task ]
 .br
 .B bla audit
 .RI [ PATH ]
@@ -50,8 +52,8 @@ attaches a file, Ctrl\-C stops the answer and Ctrl\-D quits.
 .PP
 Everything in
 .B bla
-is a plugin: the file and shell tools, web search, memory, MCP servers, sub\-agents,
-swarms of agents, hooks and skills.
+is a plugin: the file and shell tools, web search, memory, MCP servers, agents,
+teams of agents, hooks and skills.
 .SH COMMANDS
 .TP
 .B login
@@ -80,8 +82,14 @@ Looks for a newer release. A
 installed by the system's package manager is never replaced; this only says
 which version is the latest.
 .TP
-.BR swarm " [\fIID\fR]"
-Shows a swarm of agents at work: one pane per member and their shared board.
+.BR swarm " \fITASK\fR"
+The same as typing
+.B /swarm
+.I TASK
+in a new chat: the main agent runs the task as a team, a planner and workers whose
+units a check accepts.
+.B /jobs
+in the chat shows the team and stops it.
 .TP
 .BR audit " [\fIPATH\fR]"
 Runs a read\-only security audit of a code base with several models at once:
@@ -187,7 +195,8 @@ does not check by itself.
 .SH FILES
 .TP
 .I ~/.bla/
-Settings, sessions, memory, skills, plugins, audits and swarms.
+Settings, sessions, memory, skills, plugins, agent types, and work folders for
+teams, audits and recipes.
 .TP
 .I ~/.bla/mcp.json
 MCP servers for every project.

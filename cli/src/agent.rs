@@ -9,6 +9,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// How many times plugins may keep a finished turn going (a Stop hook, a goal), so it can't loop forever.
 const MAX_CONTINUATIONS: usize = 25;
@@ -32,6 +33,8 @@ pub struct Agent {
     pub instructions: Option<String>,
     /// While the user is talking rather than typing: write the answer to be heard.
     pub spoken: bool,
+    /// Whether the system prompt names the model answering (the `modelInPrompt` setting).
+    pub name_model: bool,
     /// This conversation's own entry in the agent registry, so its spending is counted beside its children's.
     /// A bridge that is not a registered agent leaves it unset.
     pub registered: Option<Arc<Mutex<crate::registry::Handle>>>,
@@ -85,6 +88,33 @@ pub fn base_prompt(cwd: &std::path::Path) -> String {
     )
 }
 
+/// How long to wait before each new try of a request lost on the way.
+const RETRY_WAITS: [u64; 3] = [2, 5, 15];
+
+/// A request that failed on the way rather than by the server's decision, and is worth sending again.
+fn transient(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    e.starts_with("the connection broke")
+        || e.starts_with("http 502")
+        || e.starts_with("http 503")
+        || e.starts_with("http 504")
+        || ["connection refused", "connection reset", "peer disconnected", "timed out", "timeout", "broken pipe", "unexpected eof"]
+            .iter()
+            .any(|w| e.contains(w))
+}
+
+/// Waits, unless stopped first. False when stopped.
+fn wait_unless(cancel: &AtomicBool, wait: Duration) -> bool {
+    let until = std::time::Instant::now() + wait;
+    while std::time::Instant::now() < until {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    !cancel.load(Ordering::Relaxed)
+}
+
 impl Agent {
     pub fn new(host: Host, provider: Arc<dyn Provider>, session: Session, model: String) -> Agent {
         Agent {
@@ -101,6 +131,7 @@ impl Agent {
             cancel: Arc::new(AtomicBool::new(false)),
             instructions: None,
             spoken: false,
+            name_model: true,
             registered: None,
             system: None,
             always: HashSet::new(),
@@ -122,6 +153,18 @@ impl Agent {
     pub fn build_system(&mut self) {
         let ps = self.plugin_session();
         let mut base = base_prompt(&self.session.cwd);
+        // Nothing else tells a model which model it is. It is rebuilt with the model, so after /model the next request
+        // names the new one; within one model it never changes, so the cached start of the prompt stays valid.
+        if self.name_model && !self.model.is_empty() {
+            // An alias says nothing about the model behind it ("alias-fast"), so the endpoint's list is asked what it is.
+            let what = match self.provider.model_root(&self.model) {
+                Some(root) => format!("{}, which is {root}", self.model),
+                None => self.model.clone(),
+            };
+            base.push_str(&format!(
+                "\n\nYou are running as the model {what}. The user can switch models during a conversation, so earlier answers here may have been written by another model."
+            ));
+        }
         if let Some(extra) = &self.instructions {
             base.push_str("\n\n");
             base.push_str(extra);
@@ -259,6 +302,8 @@ impl Agent {
             self.take_messages();
             self.compact_if_needed();
             let prompt_bytes;
+            // This request's time to its first word and its streaming after it, kept with its tokens in the stats.
+            let timing: Option<(Duration, Duration)>;
             let reply = {
                 let request = Request {
                     model: &self.model,
@@ -271,21 +316,41 @@ impl Agent {
                 let sent = std::time::Instant::now();
                 let mut first: Option<std::time::Instant> = None;
                 let mut chars = 0usize;
-                let mut on = |delta: Delta| {
-                    let t = match delta {
-                        Delta::Text(t) | Delta::Thinking(t) => t,
+                // A request lost on the way — the connection dropped mid-answer, or a gateway answered 502, 503 or
+                // 504 — is sent again rather than ending the turn: one dropped connection used to throw away a whole
+                // run of thirty steps. What the server refused (a 4xx, a rate limit) is not retried here.
+                let mut tries = 0;
+                let reply = loop {
+                    let reply = {
+                        let mut on = |delta: Delta| {
+                            let t = match delta {
+                                Delta::Text(t) | Delta::Thinking(t) => t,
+                            };
+                            if !t.is_empty() {
+                                first.get_or_insert_with(std::time::Instant::now);
+                            }
+                            chars += t.chars().count();
+                            match delta {
+                                Delta::Text(t) => ui.text(t),
+                                Delta::Thinking(t) => ui.thinking(t),
+                            }
+                        };
+                        self.provider.stream(&request, &mut on, &self.cancel)
                     };
-                    if !t.is_empty() {
-                        first.get_or_insert_with(std::time::Instant::now);
-                    }
-                    chars += t.chars().count();
-                    match delta {
-                        Delta::Text(t) => ui.text(t),
-                        Delta::Thinking(t) => ui.thinking(t),
+                    match reply {
+                        Err(e) if tries < RETRY_WAITS.len() && transient(&e) && !self.cancel.load(Ordering::Relaxed) => {
+                            let wait = RETRY_WAITS[tries];
+                            tries += 1;
+                            ui.notice(&format!("{e} — sending it again in {wait}s ({tries} of {})", RETRY_WAITS.len()));
+                            if !wait_unless(&self.cancel, Duration::from_secs(wait)) {
+                                break Err(e);
+                            }
+                        }
+                        other => break other,
                     }
                 };
-                let reply = self.provider.stream(&request, &mut on, &self.cancel);
                 let args: usize = reply.as_ref().map(|r| r.message.tool_calls.iter().map(|c| c.arguments.chars().count()).sum()).unwrap_or(0);
+                timing = first.map(|f| (f - sent, f.elapsed()));
                 meter.request(
                     first.map(|f| f - sent),
                     first.map(|f| f.elapsed()).unwrap_or_default(),
@@ -304,7 +369,7 @@ impl Agent {
                 // The endpoint just told us what those bytes were worth in tokens: the one chance to learn
                 // this model's ratio, since bla carries no tokeniser of its own.
                 crate::tokens::record(&self.model, prompt_bytes, usage.input);
-                crate::stats::record_request(&self.session.id, &self.model, usage.input, usage.output);
+                crate::stats::record_request(&self.session.id, &self.model, usage.input, usage.output, timing);
                 // The registry counts requests, not just tokens: the limit bla runs into is per request, and a
                 // budget has to see this conversation's share of it alongside every agent it started.
                 if let Some(me) = &self.registered {
@@ -546,6 +611,16 @@ impl Agent {
                     outputs[index] = Some(ToolOutput::err(format!("Not allowed: {reason}")));
                     ui.tool_end(tool.name(), outputs[index].as_ref().unwrap());
                     false
+                }
+                // Asked every time (installing gigabytes): yes or no, never "Always", and nothing remembered — an earlier
+                // "Always" for the folder used to skip the question for good.
+                Decision::Ask(reason) if tool.always_asks(&args) => {
+                    if self.yes || ui.approve_once(tool.name(), &tool.summary(&args), &reason) {
+                        true
+                    } else {
+                        outputs[index] = Some(ToolOutput::err("The user declined this tool call. Ask them how to go on, or try another way."));
+                        false
+                    }
                 }
                 Decision::Ask(reason) => {
                     let keys = Self::always_keys(tool.as_ref(), &args, &self.session.cwd, self.host.asks_only_irreversible() && reason.is_empty());

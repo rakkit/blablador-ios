@@ -1,6 +1,7 @@
 //! Plans and goals. `update_plan` keeps a visible checklist for multi-step work. `/goal <text>` sets a goal the
 //! agent keeps working on until it calls `goal_status` with done or blocked: when it stops before that, the turn is
-//! kept going with a nudge (the core allows a few continuations per turn), as in the Blablador apps.
+//! kept going with a nudge (the core allows a few continuations per turn), as in the Blablador apps. A `Stop` hook is
+//! how a user makes a command decide "done", and the hook is told the open goal for that reason.
 
 use crate::llm::Message;
 use crate::plugin::{CommandResult, CommandSpec, Ctx, Kind, Plugin, Session, Tool, ToolCtx, ToolOutput};
@@ -13,6 +14,36 @@ struct State {
     goal: Option<String>,
     /// done or blocked, with the summary.
     settled: Option<(String, String)>,
+}
+
+impl State {
+    fn working(&self) -> bool {
+        self.goal.is_some() && self.settled.is_none()
+    }
+
+    fn begin(&mut self, goal: &str) {
+        self.goal = Some(goal.to_string());
+        self.settled = None;
+        self.plan.clear();
+    }
+}
+
+/// The goal of this conversation, shared with the hooks: a `Stop` hook is told the open goal.
+#[derive(Clone)]
+pub struct Goals(Arc<Mutex<State>>);
+
+impl Goals {
+    /// The goal while it is open, or nothing.
+    pub fn open(&self) -> Option<String> {
+        let state = self.0.lock().unwrap();
+        state.goal.clone().filter(|_| state.working())
+    }
+
+    /// Starts a goal, replacing any other.
+    #[cfg(test)]
+    pub fn start(&self, goal: &str) {
+        self.0.lock().unwrap().begin(goal);
+    }
 }
 
 fn mark(status: &str) -> &'static str {
@@ -98,8 +129,7 @@ impl Tool for GoalStatus {
             return ToolOutput::err("No goal is set.");
         }
         let status = if args["status"] == "done" { "done" } else { "blocked" };
-        let summary = args["summary"].as_str().unwrap_or_default().to_string();
-        state.settled = Some((status.into(), summary));
+        state.settled = Some((status.into(), args["summary"].as_str().unwrap_or_default().to_string()));
         ToolOutput::ok(if status == "done" { "Goal reached. Tell the user briefly what was done." } else { "Noted. Tell the user what you need from them." })
     }
 }
@@ -111,6 +141,11 @@ pub struct Plan {
 impl Plan {
     pub fn new() -> Plan {
         Plan { state: Arc::default() }
+    }
+
+    /// The handle other plugins use to read or start this conversation's goal.
+    pub fn goals(&self) -> Goals {
+        Goals(self.state.clone())
     }
 }
 
@@ -154,9 +189,7 @@ impl Plugin for Plan {
                 Some(Ok(CommandResult::Output("Goal cleared.".into())))
             }
             "goal" => {
-                state.goal = Some(args.to_string());
-                state.settled = None;
-                state.plan.clear();
+                state.begin(args);
                 Some(Ok(CommandResult::Prompt(format!(
                     "GOAL: {args}\n\nWork towards this goal on your own: plan it with update_plan, do the work, verify it, and call goal_status when it is done or you are blocked."
                 ))))
@@ -166,16 +199,15 @@ impl Plugin for Plan {
     }
     fn turn_end(&self, _session: &Session, _messages: &[Message]) -> Option<String> {
         let state = self.state.lock().unwrap();
-        match (&state.goal, &state.settled) {
-            (Some(goal), None) => Some(format!(
-                "The goal is not settled yet: {goal}\nKeep going with the next step. If it is reached and verified, call goal_status done; if you need the user, call goal_status blocked."
-            )),
-            _ => None,
+        if !state.working() {
+            return None;
         }
+        state.goal.as_ref().map(|goal| format!(
+            "The goal is not settled yet: {goal}\nKeep going with the next step. If it is reached and verified, call goal_status done; if you need the user, call goal_status blocked."
+        ))
     }
     fn goal_open(&self, _session: &Session) -> bool {
-        let state = self.state.lock().unwrap();
-        state.goal.is_some() && state.settled.is_none()
+        self.state.lock().unwrap().working()
     }
 }
 

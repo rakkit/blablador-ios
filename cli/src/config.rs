@@ -36,6 +36,13 @@ pub struct Plugins {
     pub external: Vec<ExternalPlugin>,
 }
 
+/// Items turned off by name, in `/plugins`: `{"disabled": ["name"]}`.
+#[derive(Deserialize, Default, Clone, Debug)]
+#[serde(default)]
+pub struct Toggles {
+    pub disabled: Vec<String>,
+}
+
 #[derive(Deserialize, Clone, Debug)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
@@ -49,6 +56,9 @@ pub struct Settings {
     pub goal_max_steps: usize,
     /// Summarise the conversation before it outgrows the window. Off means it is never done for you.
     pub auto_compact: bool,
+    /// Tell the model which model it is, in the system prompt, and again after `/model`. A model is not told its own
+    /// name by anything else, and some reason worse without it (pi found this with Qwen). Off: the prompt as before.
+    pub model_in_prompt: bool,
     /// The budget the conversation is allowed to fill, in **tokens**. `null` or `"auto"` follows whatever
     /// model is in use, which is the only thing that works when a Blablador alias moves to a model with a
     /// different window halfway through a session.
@@ -61,9 +71,31 @@ pub struct Settings {
     /// the fixed eight it used to be — many small fast workers and a couple of strong ones spread across
     /// different models draw on different limits.
     pub max_agents: usize,
-    /// How far agents may nest. 1 lets this conversation start agents; 2 would let those start their own. The
-    /// default keeps it flat, because a tree of agents multiplies requests against one key.
+    /// How far agents may nest. 1 lets this conversation start agents; 2 lets those start their own. Three levels,
+    /// as Claude Code allows: `maxAgents` still caps how many are alive at once however deep the tree goes, so depth
+    /// alone does not multiply requests.
     pub max_agent_depth: usize,
+    /// How many reviewers must accept a team's unit that no program can check (a vote): at least 1. They run on the
+    /// unit's models, one model again when its list is shorter. A recipe or a unit may ask for more, never for fewer, so a
+    /// package cannot lower it. `teamVoters` in settings.json.
+    pub team_voters: u32,
+    /// The models a team's agents may run on where its recipe names none and the main agent passed none, in order of
+    /// preference. Empty: any the endpoint serves, starting on the conversation's. `teamModels` in settings.json; evals
+    /// set it to pin a run's models.
+    pub team_models: Vec<String>,
+    /// Who starts a team: `user` (the default: only a typed /swarm, one team each time) or `auto` (the model may also
+    /// start one team by itself for each message the conversation gets, as if /swarm had been typed). Anything else
+    /// reads as `user`. `teamStart` in settings.json.
+    pub team_start: String,
+    /// How many requests a team (across its whole tree of sub-teams) sends to one model at once. 0, the default: no limit
+    /// of bla's own. A rate limit (HTTP 429) still drops that model to one at a time until it answers again, so the
+    /// account's limit decides, not a number bla guessed. An audit keeps its own 2 unless this is set. `perModel` in
+    /// settings.json.
+    pub per_model: usize,
+    /// The most requests one team may spend, sub-teams included. 0, the default: no limit — a team runs until its work
+    /// is done or you stop it in /jobs. A recipe's own `budget` counts too: the smaller of the two applies. `teamBudget`
+    /// in settings.json.
+    pub team_budget: u64,
     /// How many lines of something long are shown before the rest is folded away: a tool's output, an agent's
     /// answer, a message from another session. Three keeps a conversation readable; raise it when you would
     /// rather see more without clicking. `previewLines` in settings.json.
@@ -80,6 +112,11 @@ pub struct Settings {
     /// Claude Code-style hooks: {"PreToolUse": [{"matcher": "bash", "hooks": [{"type": "command", "command": "…"}]}]}.
     pub hooks: Value,
     pub plugins: Plugins,
+    /// Packages, skills and recipes, agent types and MCP servers turned off in `/plugins`.
+    pub packages: Toggles,
+    pub skills: Toggles,
+    pub agent_types: Toggles,
+    pub mcp_servers: Toggles,
     /// Plain http to anything but this computer would send the key in the clear.
     pub allow_insecure_http: bool,
     pub trusted_projects: Vec<String>,
@@ -94,13 +131,19 @@ impl Default for Settings {
             endpoint: DEFAULT_ENDPOINT.into(),
             model: DEFAULT_MODEL.into(),
             max_agents: 8,
-            max_agent_depth: 1,
+            max_agent_depth: 3,
+            team_voters: 2,
+            team_models: Vec::new(),
+            team_start: "user".into(),
+            per_model: 0,
+            team_budget: 0,
             preview_lines: 3,
             provider: "openai".into(),
             effort: None,
             max_steps: 600,
             goal_max_steps: 1000,
             auto_compact: true,
+            model_in_prompt: true,
             auto_compact_window: Value::Null,
             auto_compact_ratio: 0.85,
             on_model_switch: "trunc".into(),
@@ -108,6 +151,10 @@ impl Default for Settings {
             permissions: Permissions::default(),
             hooks: Value::Null,
             plugins: Plugins::default(),
+            packages: Toggles::default(),
+            skills: Toggles::default(),
+            agent_types: Toggles::default(),
+            mcp_servers: Toggles::default(),
             allow_insecure_http: false,
             trusted_projects: Vec::new(),
             project_trusted: false,
@@ -123,6 +170,21 @@ fn read_json(path: &Path) -> Result<Value, String> {
     match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display())),
         Err(_) => Ok(Value::Object(Map::new())),
+    }
+}
+
+/// Set by a team for the agents it starts: the user's project, whose settings, trust and hooks they keep although they
+/// work in a worktree of their own (a worktree under `BLA_HOME` is not a trusted project, and may lack an untracked
+/// `.bla/settings.json`).
+pub const ENV_PROJECT: &str = "BLA_PROJECT";
+
+/// Where a project's configuration is read from — its settings, trust, hooks, plugins, MCP servers, skills, agent types
+/// and recipes: the project root, or in an agent a team started, the project the team was started in. Only that: the
+/// files it works on, its instructions (CLAUDE.md, AGENTS.md) and its git branch stay those of the folder it is in.
+pub fn config_root(cwd: &Path) -> PathBuf {
+    match std::env::var_os(ENV_PROJECT).filter(|p| !p.is_empty()) {
+        Some(project) => PathBuf::from(project),
+        None => project_root(cwd),
     }
 }
 
@@ -186,6 +248,16 @@ fn untrusted_subset(project: &Value) -> Value {
 }
 
 impl Settings {
+    /// How many requests go to one model at once (`perModel`): 0 for no limit.
+    pub fn per_model(&self) -> usize {
+        self.per_model
+    }
+
+    /// Whether the model may start a team by itself (`teamStart: auto`).
+    pub fn teams_auto(&self) -> bool {
+        self.team_start.trim() == "auto"
+    }
+
     /// The conversation's token budget, as the settings ask for it: `None` means follow the model.
     ///
     /// A legacy `compactAt` is converted on the way through. It counted bytes, so it is divided by the
@@ -209,7 +281,7 @@ impl Settings {
     pub fn load(cwd: &Path) -> Result<Settings, String> {
         let mut value = read_json(&user_settings_path())?;
         let user: Settings = serde_json::from_value(value.clone()).map_err(|e| format!("settings.json: {e}"))?;
-        let root = project_root(cwd);
+        let root = config_root(cwd);
         let trusted = user.trusted_projects.iter().any(|p| Path::new(p) == root);
         let project = read_json(&root.join(".bla").join("settings.json"))?;
         // Trust is the user's to give: a project can't list itself.
@@ -265,6 +337,27 @@ impl Settings {
         std::fs::write(&path, text + "\n").map_err(|e| format!("{}: {e}", path.display()))
     }
 
+    /// Turns `name` off, or back on, in a list of names turned off (`skills.disabled`, say): what `/plugins` does on
+    /// Enter. Returns whether it is off now.
+    pub fn toggle_off(list: &str, name: &str) -> Result<bool, String> {
+        let path = user_settings_path();
+        let json = read_json(&path)?;
+        let mut at = &json;
+        for part in list.split('.') {
+            at = &at[part];
+        }
+        let mut names: Vec<String> = at.as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
+        let off = if names.iter().any(|n| n == name) {
+            names.retain(|n| n != name);
+            false
+        } else {
+            names.push(name.to_string());
+            true
+        };
+        Self::save_user(list, Value::from(names))?;
+        Ok(off)
+    }
+
     pub fn trust(root: &Path) -> Result<(), String> {
         let mut list = Settings::load(root).map(|s| s.trusted_projects).unwrap_or_default();
         let root = root.display().to_string();
@@ -279,6 +372,15 @@ impl Settings {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// No limit of bla's own unless you set one: `perModel` and `teamBudget` are 0 (none) by default, read by name.
+    #[test]
+    fn team_limits_are_none_unless_set() {
+        let d = Settings::default();
+        assert_eq!((d.per_model(), d.team_budget), (0, 0));
+        let set: Settings = serde_json::from_value(json!({"perModel": 16, "teamBudget": 5000})).unwrap();
+        assert_eq!((set.per_model(), set.team_budget), (16, 5000));
+    }
 
     #[test]
     fn merges_lists_and_objects() {

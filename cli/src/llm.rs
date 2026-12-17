@@ -97,6 +97,12 @@ pub trait Provider: Send + Sync {
         None
     }
 
+    /// The model behind this name, when the provider's list says it is another (an alias), so the model can be told
+    /// what it really is.
+    fn model_root(&self, _model: &str) -> Option<String> {
+        None
+    }
+
     /// Whether this model turned out not to take a thinking effort, as seen from a refused request.
     /// Nothing is assumed in advance: the endpoint publishes no such capability.
     fn ignores_effort(&self, _model: &str) -> bool {

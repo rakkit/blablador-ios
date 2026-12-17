@@ -723,6 +723,19 @@ fn simple_looks_only(command: &str, cwd: &Path, trusted: bool) -> bool {
     let words = words(command);
     let Some(first) = words.first().filter(|w| !w.expands) else { return false };
     let program = program_name(&first.text);
+    // `cd` into a folder inside this one changes nothing, and models start most commands with it (`cd /the/project &&
+    // git diff …`), which used to make every such command ask — and, in a team where nobody answers, be refused. The
+    // parts after it are still judged from this folder, which is the stricter of the two: a path that stays inside from
+    // here stays inside from a folder below it.
+    if program == "cd" {
+        return match &words[1..] {
+            [dir] if !dir.expands && !dir.text.starts_with('-') => {
+                let path = cwd.join(&dir.text);
+                !dir.text.split(['/', '\\']).any(|p| p == "..") && util::inside(cwd, &path)
+            }
+            _ => false,
+        };
+    }
     let rest: &[Word] = if program == "git" {
         let args: Vec<&str> = words[1..].iter().map(|w| w.text.as_str()).collect();
         let Some(at) = git_subcommand_index(&args) else { return false };
@@ -768,14 +781,58 @@ fn simple_looks_only(command: &str, cwd: &Path, trusted: bool) -> bool {
         }
         // Words are checked as paths, quoted or not: patterns and messages pass, anything reaching outside doesn't,
         // and a credential file asks like it does for the read tool.
+        // An absolute path is judged like a relative one: inside this folder it is fine, anywhere else it is not.
         let path = cwd.join(w);
-        !w.contains("..") && !Path::new(w).is_absolute() && util::inside(cwd, &path) && !secret(&path)
+        let dots_are_a_range = program == "git" && revision_range(w);
+        (dots_are_a_range || !w.contains("..")) && util::inside(cwd, &path) && !secret(&path)
     })
+}
+
+/// A git revision range (`3c991e2..HEAD`, `main...topic`, `v1.0..`), whose dots are not a path's: each side is a
+/// plain ref name or empty, and no part of the word is a `..` folder.
+fn revision_range(word: &str) -> bool {
+    let Some((a, b)) = word.split_once("...").or_else(|| word.split_once("..")) else { return false };
+    let name = |s: &str| {
+        !s.starts_with(['/', '-', '.']) && !s.ends_with('/') && !s.contains("..") && s.chars().all(|c| c.is_ascii_alphanumeric() || "_-/.^~".contains(c))
+    };
+    (!a.is_empty() || !b.is_empty()) && name(a) && name(b) && !Path::new(word).components().any(|c| c == std::path::Component::ParentDir)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What models type to look at a project: `cd` into it first, absolute paths. A team's read-only units had every one
+    /// of these refused (nobody in a team answers a question), so none could run `git diff`. Inside the folder they are
+    /// looking; anything reaching outside it still is not.
+    #[test]
+    fn cd_and_absolute_paths_inside_the_folder_only_look() {
+        let here = std::env::temp_dir().canonicalize().unwrap().join(format!("bla-cd-{}", std::process::id()));
+        std::fs::create_dir_all(here.join("sub")).unwrap();
+        let h = here.display().to_string();
+        for ok in [format!("cd {h} && git diff 3c991e2..HEAD -- src/"), format!("cd {h}/sub && ls"), "cd sub && cat f".to_string(),
+                   format!("cat {h}/sub/f"), format!("cd {h} && grep -rn needle src 2>/dev/null | head -30")] {
+            assert!(looks_only(&ok, &here, true), "{ok}");
+        }
+        for bad in ["cd /etc && cat passwd".to_string(), "cd .. && ls".to_string(), "cd sub && cat ../../x".to_string(), "cd".to_string(),
+                    "cd -".to_string(), "cd $HOME && ls".to_string(), "cat /etc/hosts".to_string(), format!("cd {h}/.. && ls"),
+                    format!("cd {h} && rm -rf sub")] {
+            assert!(!looks_only(&bad, &here, true), "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&here);
+    }
+
+    #[test]
+    fn a_git_revision_range_is_not_a_path() {
+        let here = std::env::temp_dir().canonicalize().unwrap();
+        for ok in ["git diff 3c991e2..HEAD -- cli/src/tui.rs", "git log --oneline 3c991e2..HEAD", "git diff main...topic/x", "git log v1.0..HEAD^"] {
+            assert!(looks_only(ok, &here, true), "{ok}");
+        }
+        for bad in ["git diff ../other", "git diff a/../../x", "git diff x/..", "git diff ..", "git diff ...", "git diff /etc..x",
+                    "git diff a....b", "cat a..b", "git diff --no-index ../x y"] {
+            assert!(!looks_only(bad, &here, true), "{bad}");
+        }
+    }
 
     #[test]
     fn looking_runs_and_deleting_asks() {

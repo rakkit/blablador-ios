@@ -137,6 +137,13 @@ impl Permissions {
         if let Some(rule) = self.deny.iter().find(|r| any_part(r)) {
             return Decision::Deny(format!("the rule {} forbids it", rule.text));
         }
+        if tool.always_asks(args) {
+            return match self.mode() {
+                Mode::Yolo => Decision::Allow,
+                Mode::Plan => Decision::Deny("plan mode is read-only; this installs software".into()),
+                _ => Decision::Ask("it installs software, and asks every time".into()),
+            };
+        }
         // Yolo asks nothing at all, ask rules included; only a deny rule still stops it.
         let quiet = matches!(self.mode(), Mode::Yolo);
         if let Some(rule) = self.ask.iter().find(|r| any_part(r)).filter(|_| !quiet) {
@@ -161,12 +168,13 @@ impl Permissions {
                 Some(p) if secret(&util::resolve(cwd, p)) => Decision::Ask("it reads a file that may hold a secret".into()),
                 _ => Decision::Allow,
             },
-            (Mode::Plan, _) => Decision::Deny("plan mode is read-only; describe the plan, and the user can switch with /mode".into()),
+            (Mode::Plan, _) => Decision::Deny("plan mode is read-only; describe the plan, and the user can switch with Shift+Tab".into()),
             (Mode::Default, Kind::Write) => match s {
-                Some(p) if in_project(p) || scratch(&util::resolve(cwd, p)) => Decision::Allow,
+                // The project, a temporary folder, or the work folder this conversation's recipe keeps.
+                Some(p) if in_project(p) || scratch(&util::resolve(cwd, p)) || crate::work::this_chats_folder(&util::resolve(cwd, p)).is_some() => Decision::Allow,
                 Some(_) => Decision::Ask("it is outside the working directory".into()),
                 // Memory and skills reach every later prompt: the user sees those changes.
-                None => Decision::Ask("it changes what bla remembers in every session".into()),
+                None => Decision::Ask(tool.ask_reason(args).unwrap_or_else(|| "it changes what bla remembers in every session".into())),
             },
             // Default mode lets a command run unless it can't be undone; careful mode asks unless it only looks.
             (Mode::Default, Kind::Exec) => match s {
@@ -195,7 +203,6 @@ impl Plugin for Permissions {
     }
     fn commands(&self) -> Vec<CommandSpec> {
         vec![
-            CommandSpec { name: "mode".into(), help: "show or change the permission mode: default, careful, plan, yolo".into() },
             CommandSpec { name: "yolo".into(), help: "stop asking until the session ends (yolo mode); it asks nothing".into() },
             CommandSpec { name: "safe".into(), help: "back to asking: default mode".into() },
         ]
@@ -215,9 +222,16 @@ impl Plugin for Permissions {
         self.switch(name, args)
     }
 
-    /// `/yolo`, `/safe` and `/mode` take effect at once, also in the middle of an answer: `/yolo` is typed because the
+    /// `/yolo`, `/safe` and the screen's Shift+Tab take effect at once, also in the middle of an answer: `/yolo` is typed because the
     /// model keeps asking, and must not wait until the answer is over.
     fn command_now(&self, name: &str, args: &str) -> Option<Result<String, String>> {
+        // The screen's own: its mode line reads this, and Shift+Tab sets it. Just the name, nothing to parse.
+        if name == "permission-mode" {
+            if let Some(mode) = Mode::parse(args) {
+                *self.mode.lock().unwrap() = mode;
+            }
+            return Some(Ok(self.mode().name().to_string()));
+        }
         self.switch(name, args).map(|r| {
             r.map(|said| match said {
                 CommandResult::Output(text) | CommandResult::Prompt(text) => text,
@@ -227,32 +241,22 @@ impl Plugin for Permissions {
 }
 
 impl Permissions {
-    /// `/mode`, `/yolo` and `/safe`, by name, with or without the slash.
-    fn switch(&self, name: &str, args: &str) -> Option<Result<CommandResult, String>> {
-        let name = name.trim_start_matches('/');
-        // `/yolo` and `/safe` are the two to reach for mid-session (Hermes' `/yolo`); `/mode` does the rest.
-        match name {
+    /// `/yolo` and `/safe`, by name, with or without the slash. There is no `/mode`: Shift+Tab is that.
+    fn switch(&self, name: &str, _args: &str) -> Option<Result<CommandResult, String>> {
+        // `/yolo` is typed on purpose, because the model keeps asking (Hermes' `/yolo`); Shift+Tab never lands on it
+        // unless this chat has been in yolo already.
+        let said = match name.trim_start_matches('/') {
             "yolo" => {
                 *self.mode.lock().unwrap() = Mode::Yolo;
-                return Some(Ok(CommandResult::Output("Yolo: nothing asks any more. /safe goes back to default.".into())));
+                "Yolo: nothing asks any more. Shift+Tab or /safe goes back.".to_string()
             }
             "safe" => {
                 *self.mode.lock().unwrap() = Mode::Default;
-                return Some(Ok(CommandResult::Output("Permission mode: default (edits inside the project are allowed)".into())));
+                "Permission mode: default (edits inside the project are allowed)".to_string()
             }
-            "mode" => {}
             _ => return None,
-        }
-        if args.trim().is_empty() {
-            return Some(Ok(CommandResult::Output(format!("Permission mode: {}", self.mode().name()))));
-        }
-        Some(match Mode::parse(args) {
-            Some(mode) => {
-                *self.mode.lock().unwrap() = mode;
-                Ok(CommandResult::Output(format!("Permission mode: {}", mode.name())))
-            }
-            None => Err("Modes: default, careful, plan, yolo".into()),
-        })
+        };
+        Some(Ok(CommandResult::Output(said)))
     }
 }
 
@@ -436,8 +440,12 @@ mod tests {
         assert_eq!(p.mode(), Mode::Default);
         assert!(matches!(p.switch("/yolo", ""), Some(Ok(_))));
         assert_eq!(p.mode(), Mode::Yolo);
-        assert!(matches!(p.switch("/mode", "plan"), Some(Ok(_))));
+        // No /mode: the screen's Shift+Tab sets the mode, through permission-mode.
+        assert!(p.switch("/mode", "plan").is_none());
+        assert_eq!(p.mode(), Mode::Yolo);
+        assert_eq!(p.command_now("permission-mode", "plan"), Some(Ok("plan".into())));
         assert_eq!(p.mode(), Mode::Plan);
+        assert_eq!(p.command_now("permission-mode", ""), Some(Ok("plan".into())), "read without changing");
         assert!(p.switch("help", "").is_none());
     }
 

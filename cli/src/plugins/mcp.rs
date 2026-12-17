@@ -36,6 +36,9 @@ pub enum Transport {
 /// The servers in one `mcp.json`-style file.
 pub fn read_config(file: &Path) -> Result<Vec<ServerConfig>, String> {
     let Ok(text) = std::fs::read_to_string(file) else { return Ok(Vec::new()) };
+    // A package's servers name their own folder as Claude Code does.
+    let folder = file.parent().map(|p| p.to_string_lossy().replace('\\', "\\\\")).unwrap_or_default();
+    let text = text.replace("${CLAUDE_PLUGIN_ROOT}", &folder);
     let v: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", file.display()))?;
     let mut out = Vec::new();
     for (name, s) in v["mcpServers"].as_object().into_iter().flatten() {
@@ -418,23 +421,25 @@ pub fn remove_server(file: &Path, name: &str) -> Result<String, String> {
 }
 
 impl Mcp {
-    /// Reads the config files and starts the servers, all at once.
-    pub fn new(project_root: &Path, trusted: bool) -> Mcp {
+    /// Reads the config files and starts the servers, all at once: the user's, the `.mcp.json` of the packages that are
+    /// on, and a trusted project's, with the servers turned off in `/plugins` left out.
+    pub fn with_packages(project_root: &Path, trusted: bool, package_files: &[PathBuf], off: &[String]) -> Mcp {
         let mut files = vec![util::bla_home().join("mcp.json")];
+        files.extend(package_files.iter().cloned());
         if trusted {
             files.push(project_root.join(".mcp.json"));
         }
-        Self::from_files(&files, project_root)
+        Self::from_files(&files, project_root, off)
     }
 
-    fn from_files(files: &[PathBuf], cwd: &Path) -> Mcp {
+    fn from_files(files: &[PathBuf], cwd: &Path, off: &[String]) -> Mcp {
         let mut warnings = Vec::new();
         let mut configs: Vec<ServerConfig> = Vec::new();
         for file in files {
             match read_config(file) {
                 // The project's entry wins over the user's of the same name.
                 Ok(list) => {
-                    for c in list {
+                    for c in list.into_iter().filter(|c| !off.contains(&c.name)) {
                         configs.retain(|o| o.name != c.name);
                         configs.push(c);
                     }
@@ -585,7 +590,7 @@ for line in sys.stdin:
         std::fs::write(dir.join("fake.py"), FAKE).unwrap();
         let config = json!({"mcpServers": {"fake": {"command": "python3", "args": [dir.join("fake.py").display().to_string()]}, "broken": {"command": "/nonexistent/x"}}});
         std::fs::write(dir.join("mcp.json"), config.to_string()).unwrap();
-        let mcp = Mcp::from_files(&[dir.join("mcp.json")], &dir);
+        let mcp = Mcp::from_files(&[dir.join("mcp.json")], &dir, &[]);
         let names: Vec<&str> = mcp.tools.iter().map(|t| t.name()).collect();
         assert_eq!(names, vec!["fake__echo", "fake__look"]);
         assert!(mcp.warnings.lock().unwrap().iter().any(|w| w.contains("broken")));

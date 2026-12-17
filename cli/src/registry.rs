@@ -194,6 +194,46 @@ pub fn log_of(id: &str) -> PathBuf {
     agent_dir(id).join("events.jsonl")
 }
 
+/// An agent's last `most` steps as text, for another agent to read (job_status): what it was asked, what it said — a
+/// reply's streamed pieces joined into one — the tools it called, and errors.
+pub fn steps_of(id: &str, most: usize) -> String {
+    let Ok(text) = std::fs::read_to_string(log_of(id)) else { return "Nothing recorded for it yet.".into() };
+    let mut steps: Vec<String> = Vec::new();
+    let mut writing = false;
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        let said = |k: &str| v[k].as_str().unwrap_or_default().trim().to_string();
+        match v["type"].as_str().unwrap_or_default() {
+            "wake" => {
+                steps.push(format!("asked: {}", crate::util::clip(&said("prompt"), 400)));
+                writing = false;
+            }
+            "text" => {
+                let piece = v["text"].as_str().unwrap_or_default();
+                match steps.last_mut() {
+                    Some(last) if writing => last.push_str(piece),
+                    _ => {
+                        steps.push(format!("said: {piece}"));
+                        writing = true;
+                    }
+                }
+            }
+            "tool_start" => {
+                steps.push(format!("tool: {} {}", said("name"), crate::util::clip(&said("summary"), 200)));
+                writing = false;
+            }
+            "error" => {
+                steps.push(format!("error: {}", crate::util::clip(&said("text"), 300)));
+                writing = false;
+            }
+            _ => {}
+        }
+    }
+    let steps: Vec<String> = steps.into_iter().map(|s| crate::util::clip(s.trim(), 600).to_string()).filter(|s| !s.is_empty()).collect();
+    let skip = steps.len().saturating_sub(most);
+    if steps.is_empty() { "Nothing recorded for it yet.".into() } else { steps[skip..].join("\n") }
+}
+
 /// Where messages for an agent wait. Durable, because an agent is a process: a session you want to reach may
 /// not be running, and a message that only works when both ends are live is not a message, it is a phone call.
 pub fn inbox_of(id: &str) -> PathBuf {
@@ -210,10 +250,16 @@ fn read_mark_of(id: &str) -> PathBuf {
 }
 
 /// How much of the mailbox has already been taken in: the furthest any reader has got.
+///
+/// A mark past the end of the mailbox is ignored. The mailbox only grows, so no reader can have got there: such a
+/// line is two marks run together (an older bla wrote the mark with no line ending, and the next mark was appended
+/// straight after it, `3295` and `3679` making `32953679`). Taken as the furthest, it sent the reader back to the
+/// first message, and every turn handed the model the whole mailbox again.
 pub fn marked(id: &str) -> u64 {
+    let end = std::fs::metadata(inbox_of(id)).map(|m| m.len()).unwrap_or(0);
     std::fs::read_to_string(read_mark_of(id))
         .ok()
-        .and_then(|t| t.lines().filter_map(|l| l.trim().parse::<u64>().ok()).max())
+        .and_then(|t| t.lines().filter_map(|l| l.trim().parse::<u64>().ok()).filter(|&at| at <= end).max())
         .unwrap_or(0)
 }
 
@@ -237,12 +283,14 @@ pub fn mark(id: &str, at: u64) {
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 64 * 1024) {
         let highest = marked(id).max(at);
         let fresh = path.with_extension("read.new");
-        if std::fs::write(&fresh, highest.to_string()).is_ok() && std::fs::rename(&fresh, &path).is_ok() {
+        if std::fs::write(&fresh, format!("{highest}\n")).is_ok() && std::fs::rename(&fresh, &path).is_ok() {
             return;
         }
     }
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(file, "{at}");
+        // Started on a line of its own, in the same single write: a file whose last mark has no line ending (an older
+        // bla's) would otherwise join the two numbers into one.
+        let _ = file.write_all(format!("\n{at}\n").as_bytes());
     }
 }
 
@@ -344,7 +392,9 @@ pub fn inbox(id: &str, from: u64) -> (Vec<Message>, u64) {
     let path = inbox_of(id);
     let Ok(mut file) = std::fs::File::open(&path) else { return (Vec::new(), from) };
     let end = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let start = if from > end { 0 } else { from };
+    // The mailbox only grows, so a cursor past its end is a broken one. Starting again at the first message handed the
+    // model every old message on every turn; nothing new can be before the end.
+    let start = from.min(end);
     if std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(start)).is_err() {
         return (Vec::new(), start);
     }
@@ -436,6 +486,15 @@ fn find_in(agents: &[Agent], who: &str, tree: Option<&str>) -> Option<Agent> {
 ///
 /// A pure function over the records so it can be tested without a registry on disk.
 pub fn may_message(from: &str, to: &Agent, agents: &[Agent]) -> Result<(), String> {
+    // Before anything else: nothing reads a retired agent's mailbox and nothing may start it again, so a
+    // message to one was written, then hung waiting for an answer that could never come. Its record stays
+    // to be read; that is all it is now.
+    if to.state == State::Retired {
+        return Err(format!(
+            "@{} is retired: its record is there to read, but nothing can be sent to it.",
+            if to.name.is_empty() { to.id.as_str() } else { to.name.as_str() }
+        ));
+    }
     if to.parent.is_none() {
         return Ok(());
     }
@@ -751,7 +810,7 @@ pub fn depth_of(id: &str, agents: &[Agent]) -> usize {
 /// `max_depth` counts how far agents may nest: 1 lets this conversation start agents but stops those agents
 /// starting their own. That also closes a hole that was never intended — a `task` child was denied the `agents`
 /// plugin, so it could not call `task` again, but it still received the swarm *coordinator* tools and could
-/// raise a team of its own through `swarm_add`.
+/// raise a team of its own through `team_start`.
 pub fn may_start(parent: Option<&str>, max_agents: usize, max_depth: usize) -> Result<(), String> {
     allows(&all(), parent, max_agents, max_depth)
 }
@@ -845,13 +904,6 @@ impl Handle {
         }
     }
 
-    /// The model it is really on, after a fallback.
-    pub fn model(&mut self, model: &str) {
-        if self.agent.model != model {
-            self.agent.model = model.to_string();
-            write(&self.agent);
-        }
-    }
 
     pub fn session(&mut self, session: &str) {
         if self.agent.session.as_deref() != Some(session) {
@@ -941,13 +993,98 @@ mod tests {
         assert_eq!(find(&id).map(|a| a.name).unwrap_or_default(), "Fix the parser");
     }
 
+    /// The loop a user hit after resuming: an older bla had written the mark with no line ending, the next mark was
+    /// appended straight after it, and `3295` + `3679` read as `32953679` — past the end of the mailbox, which sent
+    /// every reader back to the first message on every turn.
+    #[test]
+    fn a_mark_run_together_with_an_old_one_does_not_resend_the_mailbox() {
+        let id = ids("joined");
+        for n in 0..3 {
+            send(&id, "someone", "Someone", &format!("note {n}")).unwrap();
+        }
+        let (all, end) = inbox(&id, 0);
+        assert_eq!(all.len(), 3);
+        // As an older bla left it: one mark, no line ending.
+        std::fs::write(read_mark_of(&id), format!("{}", end / 2)).unwrap();
+        mark(&id, end);
+        assert_eq!(marked(&id), end, "the new mark is a line of its own, not joined to the old one");
+        assert!(inbox(&id, marked(&id)).0.is_empty(), "nothing old comes again");
+
+        // A file already broken the way the user's was.
+        std::fs::write(read_mark_of(&id), format!("{}{}\n{end}\n", end / 2, end)).unwrap();
+        assert_eq!(marked(&id), end, "a mark past the mailbox's end is ignored");
+        assert!(inbox(&id, marked(&id)).0.is_empty());
+        assert!(inbox(&id, end * 1000).0.is_empty(), "a cursor past the end delivers nothing, not everything");
+
+        send(&id, "someone", "Someone", "new").unwrap();
+        let (fresh, _) = inbox(&id, marked(&id));
+        assert_eq!(fresh.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["new"], "only what is new arrives");
+    }
+
+    /// The user's file as it was on disk: the first line two marks joined, then the marks written after it.
+    #[test]
+    fn the_broken_file_a_user_had_reads_as_its_last_real_mark() {
+        let id = ids("theirs");
+        let text = "x".repeat(4000);
+        send(&id, "someone", "Someone", &text).unwrap();
+        let end = std::fs::metadata(inbox_of(&id)).unwrap().len();
+        let (a, b) = (end / 3, end / 2);
+        let mut broken = format!("{a}{b}\n");
+        broken.push_str(&format!("{b}\n").repeat(5));
+        broken.push_str(&format!("{end}\n").repeat(20));
+        std::fs::write(read_mark_of(&id), broken).unwrap();
+        assert_eq!(marked(&id), end);
+        assert!(inbox(&id, marked(&id)).0.is_empty(), "a resumed conversation gets none of its old mail");
+    }
+
+    /// The file is rewritten when it grows long. The rewritten mark must end its line, or the next mark joins it —
+    /// the same fault again, made by bla itself.
+    #[test]
+    fn a_rewritten_mark_file_still_takes_the_next_mark() {
+        let id = ids("rewrite");
+        for n in 0..40 {
+            send(&id, "someone", "Someone", &format!("note {n}")).unwrap();
+        }
+        let end = std::fs::metadata(inbox_of(&id)).unwrap().len();
+        // Long enough to be rewritten on the next mark.
+        let line = format!("{}\n", end / 4);
+        std::fs::write(read_mark_of(&id), line.repeat(70 * 1024 / line.len() + 1)).unwrap();
+        mark(&id, end / 2);
+        let after = std::fs::read_to_string(read_mark_of(&id)).unwrap();
+        assert!(after.len() < 64, "it was rewritten: {} bytes", after.len());
+        assert!(after.ends_with('\n'), "the rewritten mark ends its line: {after:?}");
+        mark(&id, end);
+        assert_eq!(marked(&id), end, "the next mark is its own line: {:?}", std::fs::read_to_string(read_mark_of(&id)));
+    }
+
+    /// Several readers marking at once on a file an older bla left without a line ending: whatever order the
+    /// appends land in, the mark is the furthest any of them read.
+    #[test]
+    fn readers_marking_at_once_on_an_old_file_agree() {
+        let id = ids("race");
+        for n in 0..20 {
+            send(&id, "someone", "Someone", &format!("note {n}")).unwrap();
+        }
+        let end = std::fs::metadata(inbox_of(&id)).unwrap().len();
+        std::fs::write(read_mark_of(&id), format!("{}", end / 5)).unwrap();
+        std::thread::scope(|scope| {
+            for k in 1..=8u64 {
+                let id = id.clone();
+                scope.spawn(move || mark(&id, end * k / 8));
+            }
+        });
+        assert_eq!(marked(&id), end);
+        assert!(inbox(&id, marked(&id)).0.is_empty());
+    }
+
     /// Two readers mark at once — the chat between steps, and the same agent being woken in another process.
     /// Read-compare-write let the later write win whatever it held, so the cursor could go backwards and hand
     /// the messages in between over twice. The highest mark is the mark.
     #[test]
     fn a_read_mark_never_moves_backwards() {
         let id = ids("mark");
-        let _ = std::fs::create_dir_all(agent_dir(&id));
+        // A mailbox longer than any mark below: a mark past its end is not one any reader made.
+        send(&id, "someone", "Someone", &"x".repeat(300)).unwrap();
         mark(&id, 100);
         assert_eq!(marked(&id), 100);
         // A reader that had an older idea of where it was gets no say.

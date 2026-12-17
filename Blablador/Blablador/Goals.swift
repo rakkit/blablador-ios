@@ -311,7 +311,7 @@ struct SlashCommand {
             panel("proteins", "atom", "Fold, design and sample proteins", .proteins),
         ]
 #if os(macOS)
-        all.append(SlashCommand(name: "proof", icon: "function", text: "Prove a theorem in Lean 4 (setup, paper SLUG, swarm, list)", kind: .action { .proof(text: $0) }))
+        all.append(SlashCommand(name: "proof", icon: "function", text: "Prove a theorem in Lean 4 (setup, paper SLUG, list)", kind: .action { .proof(text: $0) }))
         all.append(SlashCommand(name: "audit", icon: "checkmark.shield", text: "Security audit of a folder by several models", kind: .action { .securityAudit(path: $0) }))
 #endif
         return all

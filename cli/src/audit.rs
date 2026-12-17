@@ -11,16 +11,17 @@
 //! 3. each finding is checked by two core models of other families, from the claim and the code alone;
 //! 4. split votes go to a judge; 5. the report, in Markdown and SARIF.
 //!
-//! State is saved after every job in `~/.bla/audits/<id>/state.json`, so `--resume` carries an interrupted audit on.
+//! State is saved after every job in `~/.bla/work/audit/<id>/state.json` (`~/.bla/audits/` before), so `--resume`
+//! carries an interrupted audit on.
 
 use crate::config::Settings;
 use crate::plugin::Host;
 use crate::plugins::{self, permissions::Mode};
 use crate::child::Outcome;
-use crate::{secret, util};
+use crate::{engine, secret, util};
 use blablador_models::audit::{self as rules, Finding, Roster, Status, Track, Unit, Verdict};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -60,9 +61,6 @@ Options:
       --no-scanners     don't run semgrep, gitleaks or osv-scanner
       --resume ID       carry on an interrupted audit
       --roster          show the models, which are served, and how each has done
-      --attach [ID]     show an audit that is running (started elsewhere) to its end;
-                        starting an audit while one runs does this too
-      --stop            ask the running audit to stop after its jobs in flight
   -t, --thinking        show what each model answered (hidden by default)
       --json            JSON lines on stdout for the apps: start, event, progress, done, error";
 
@@ -70,14 +68,13 @@ const UNIT_BYTES: u64 = 60_000;
 const MAX_FILE: u64 = 400_000;
 /// What `ask` says when a job ran past a limit. No job has one (a model takes as long as it takes), so this is
 /// only reached if a caller gives one.
-const TOO_LONG: &str = "took too long";
+const TOO_LONG: &str = engine::TOO_LONG;
 /// What `ask` says when a model kept making the same tool call (`rules::LoopGuard`): the job goes to another model.
-const LOOPING: &str = "went round in circles";
-/// Another model answered the same job first.
+const LOOPING: &str = engine::LOOPING;
+/// Another model answered the same job first: the engine stopped this attempt.
 const BEATEN: &str = "beaten";
-const PER_MODEL: usize = 2;
 /// Plugins a child doesn't need: an auditor reads, it doesn't search the web, remember, delegate or schedule.
-const CHILD_OFF: &[&str] = &["skills", "memory", "checkpoints", "blablador", "mcp", "web", "agents", "swarm", "processes", "plan", "hooks", "hermes", "proof"];
+const CHILD_OFF: &[&str] = &["skills", "memory", "checkpoints", "blablador", "mcp", "web", "agents", "swarm", "processes", "plan", "hooks", "lean", "timer"];
 
 #[derive(Default)]
 struct Options {
@@ -92,10 +89,7 @@ struct Options {
     resume: Option<String>,
     roster: bool,
     json: bool,
-    /// `--attach`: Some("") for the running audit, Some(id) for that one.
-    attach: Option<String>,
     thinking: bool,
-    stop: bool,
 }
 
 fn parse(argv: &[String]) -> Result<Options, String> {
@@ -121,12 +115,9 @@ fn parse(argv: &[String]) -> Result<Options, String> {
             "--resume" => o.resume = Some(value()?),
             "--roster" => o.roster = true,
             "--json" => o.json = true,
-            "--attach" => o.attach = Some(String::new()),
             "-t" | "--thinking" => o.thinking = true,
-            "--stop" => o.stop = true,
             "-h" | "--help" => return Err(USAGE.into()),
             _ if a.starts_with('-') => return Err(format!("Unknown option {a}.\n\n{USAGE}")),
-            _ if o.attach.as_deref() == Some("") => o.attach = Some(a.clone()),
             _ if o.target.is_none() => o.target = Some(a.clone()),
             _ => return Err(format!("One folder at a time.\n\n{USAGE}")),
         }
@@ -169,17 +160,39 @@ struct State {
     planned: bool,
 }
 
+/// Where audits keep their folders: a work folder each, `BLA_HOME/work/audit/<id>/`.
 fn audits_dir() -> PathBuf {
-    util::bla_home().join("audits")
+    util::bla_home().join("work").join("audit")
+}
+
+/// The folders audits are in: the current place, and `BLA_HOME/audits/`, where they were kept before.
+pub fn audit_roots() -> [PathBuf; 2] {
+    [audits_dir(), util::bla_home().join("audits")]
+}
+
+/// The folder of audit `id`: wherever it already is, else the current place.
+fn dir_of(id: &str) -> PathBuf {
+    audit_roots().into_iter().map(|r| r.join(id)).find(|d| d.join("state.json").is_file()).unwrap_or_else(|| audits_dir().join(id))
+}
+
+/// Every audit folder, in both places.
+fn audit_folders() -> Vec<PathBuf> {
+    audit_roots().iter().filter_map(|r| std::fs::read_dir(r).ok()).flat_map(|e| e.flatten().map(|x| x.path())).collect()
 }
 
 impl State {
     fn dir(&self) -> PathBuf {
-        audits_dir().join(&self.id)
+        dir_of(&self.id)
     }
     fn save(&self) {
         let dir = self.dir();
         let _ = std::fs::create_dir_all(dir.join("logs"));
+        // Which chat started it, so that chat follows this audit and no other bla's.
+        if let Ok(owner) = std::env::var(OWNER_ENV) {
+            if !owner.is_empty() && !dir.join("owner").exists() {
+                let _ = std::fs::write(dir.join("owner"), owner);
+            }
+        }
         let tmp = dir.join("state.json.tmp");
         if let Ok(text) = serde_json::to_string_pretty(self) {
             if std::fs::write(&tmp, text).is_ok() {
@@ -188,7 +201,7 @@ impl State {
         }
     }
     fn load(id: &str) -> Result<State, String> {
-        let text = std::fs::read_to_string(audits_dir().join(id).join("state.json")).map_err(|_| format!("No audit {id} in {}.", audits_dir().display()))?;
+        let text = std::fs::read_to_string(dir_of(id).join("state.json")).map_err(|_| format!("No audit {id} in {}.", audits_dir().display()))?;
         serde_json::from_str(&text).map_err(|e| format!("The audit's state is damaged: {e}"))
     }
 }
@@ -213,21 +226,9 @@ pub fn main(argv: &[String], cwd: &Path) -> Result<(), String> {
 }
 
 fn audit(o: Options, cwd: &Path) -> Result<(), String> {
-    if o.stop {
-        let id = stop_running().ok_or("No audit is running.")?;
-        if JSON.load(Ordering::Relaxed) {
-            emit(serde_json::json!({"type": "stopping", "id": id}));
-        } else {
-            eprintln!("Audit {id} stops after the jobs in flight.");
-        }
-        return Ok(());
-    }
-    if let Some(id) = &o.attach {
-        return attach(if id.is_empty() { None } else { Some(id.as_str()) });
-    }
     let settings = Settings::load(cwd)?;
     let Some(key) = secret::api_key() else { return Err("No key: run bla login first.".into()) };
-    let only: Vec<String> = ["core-tools", "skills", "memory", "checkpoints", "blablador", "mcp", "web", "agents", "swarm", "processes", "plan", "hooks", "hermes", "proof", "context", "compaction"]
+    let only: Vec<String> = ["core-tools", "skills", "memory", "checkpoints", "blablador", "mcp", "web", "agents", "swarm", "processes", "plan", "hooks", "lean", "context", "compaction"]
         .map(String::from)
         .to_vec();
     let (loaded, _) = plugins::load(plugins::Options { settings: &settings, cwd, api_key: key, model: settings.model.clone(), source: "startup", mode: Mode::Careful, disabled: &only });
@@ -266,14 +267,10 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
             ..Default::default()
         }
     };
-    // One audit at a time: starting another while one runs shows that one instead.
+    // One at a time, on this machine: two would share the same models and each take twice as long. Another bla's audit
+    // is that bla's: it is not shown here, nor stopped from here. It is said, and this one does not start.
     if let Some((id, target)) = running() {
-        if JSON.load(Ordering::Relaxed) {
-            emit(serde_json::json!({"type": "event", "text": format!("An audit is already running ({target}); showing it.")}));
-        } else {
-            eprintln!("An audit is already running ({id}, of {target}); showing it. Ctrl-C stops it, twice leaves it running.");
-        }
-        return attach(Some(&id));
+        return Err(format!("Another audit is running ({id}, of {target}), started by another bla; let it finish, or stop it there, then start this one."));
     }
     state.save();
     let lock_file = state.dir().join("running");
@@ -319,9 +316,14 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
             }
         });
     }
-    // Every model works at once, up to PER_MODEL jobs each, unless -j says otherwise.
-    let workers = if o.jobs > 0 { o.jobs } else { (state.lock().unwrap().roster.all().len() + 1) * PER_MODEL };
-    let run = Runner { state: state.clone(), cancel: cancel.clone(), workers };
+    // Every model works at once, up to `perModel` jobs each when it is set, else the audit's own 2, unless -j says
+    // otherwise. The audit is the apps' too: its pace changes only when the user sets one.
+    let per_model = match settings.per_model() {
+        0 => 2,
+        n => n,
+    };
+    let workers = if o.jobs > 0 { o.jobs } else { (state.lock().unwrap().roster.all().len() + 1) * per_model };
+    let run = Runner { state: state.clone(), cancel: cancel.clone(), workers, per_model };
 
     if phase(&state) == 0 {
         if o.scanners {
@@ -374,9 +376,57 @@ fn audit(o: Options, cwd: &Path) -> Result<(), String> {
     write_report(&s, o.out.as_deref())
 }
 
-/// Whether this chat shows audits: only once it asked, with `/audit` (starting, resuming or attaching to one), so
-/// an audit doesn't fill every open chat. `/audit hide` turns it off again.
+/// Whether this chat shows audits: only once it asked, with `/audit`, so an audit doesn't fill every open chat — and then
+/// only its own (see `mine`).
 pub static FOLLOWING: AtomicBool = AtomicBool::new(false);
+
+/// Set on the audit a chat starts, and written into its folder as `owner`.
+pub const OWNER_ENV: &str = "BLA_AUDIT_OWNER";
+
+/// This process's token, given to the audits it starts.
+pub fn token() -> &'static str {
+    static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TOKEN.get_or_init(|| util::random_hex(12))
+}
+
+/// This chat's audit, newest, as job_status gives it: where it is, what it has found so far, and its last steps.
+pub fn progress_of_mine() -> Option<String> {
+    // The one most recently saved, of those this chat started.
+    let dir = audit_folders()
+        .into_iter()
+        .filter(|d| mine(d))
+        .filter_map(|d| Some((std::fs::metadata(d.join("state.json")).ok()?.modified().ok()?, d)))
+        .max_by_key(|(at, _)| *at)?
+        .1;
+    let s: State = serde_json::from_str(&std::fs::read_to_string(dir.join("state.json")).ok()?).ok()?;
+    const PHASES: [&str; 6] = ["running the scanners", "mapping the code", "hunting", "verifying", "judging", "done"];
+    let mut out = format!(
+        "Audit {} of {}: {} (phase {} of 5), {} model jobs run, {} findings so far.",
+        s.id,
+        s.target.display(),
+        PHASES[(s.phase as usize).min(5)],
+        s.phase,
+        s.jobs,
+        s.findings.len()
+    );
+    for f in s.findings.iter().take(10) {
+        out.push_str(&format!("\n  {:?} {} ({}:{})", f.severity, f.title, f.file, f.line));
+    }
+    if let Ok(p) = std::fs::read_to_string(dir.join("progress")) {
+        out.push_str(&format!("\nNow: {}", p.trim()));
+    }
+    if let Ok(events) = std::fs::read_to_string(dir.join("events")) {
+        let lines: Vec<&str> = events.lines().collect();
+        out.push_str(&format!("\nLast steps:\n  {}", lines[lines.len().saturating_sub(8)..].join("\n  ")));
+    }
+    Some(out)
+}
+
+/// Whether an audit folder is one this chat started. Following "every audit" once this chat had run one showed another
+/// bla's audit, started later, as if it were this chat's.
+fn mine(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("owner")).is_ok_and(|o| o.trim() == token())
+}
 
 /// Set by `--json`: the apps read stdout as JSON lines instead of the text meant for a terminal.
 static JSON: AtomicBool = AtomicBool::new(false);
@@ -453,10 +503,10 @@ pub enum Feed {
 /// file has been read. The chat calls it about once a second.
 pub fn new_events(seen: &mut BTreeMap<PathBuf, u64>, since: std::time::SystemTime) -> Vec<Feed> {
     let mut out = Vec::new();
-    let Ok(dirs) = std::fs::read_dir(audits_dir()) else { return out };
-    let mut dirs: Vec<PathBuf> = dirs.flatten().map(|e| e.path()).collect();
+    let dirs = audit_folders();
+    let mut dirs: Vec<PathBuf> = dirs;
     dirs.sort();
-    for dir in dirs {
+    for dir in dirs.into_iter().filter(|d| mine(d)) {
         let live = std::fs::read_to_string(dir.join("running")).ok().and_then(|t| t.trim().parse::<u32>().ok()).is_some_and(alive);
         for name in ["events", "outputs.jsonl"] {
             let path = dir.join(name);
@@ -486,26 +536,27 @@ pub fn new_events(seen: &mut BTreeMap<PathBuf, u64>, since: std::time::SystemTim
     out
 }
 
-/// `/audit stop`: asks the running audit, wherever it was started, to stop after its jobs in flight.
-pub fn stop_running() -> Option<String> {
-    let (id, _) = running()?;
-    let pid = std::fs::read_to_string(audits_dir().join(&id).join("running")).ok()?.trim().parse::<u32>().ok()?;
-    stop_process(pid);
-    Some(id)
-}
-
-/// The newest audit that never got to its report, for `/audit resume`.
-pub fn last_unfinished() -> Option<(String, PathBuf)> {
-    let mut ids: Vec<String> = std::fs::read_dir(audits_dir()).ok()?.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+/// The newest stopped audit of `target` (an id), when it has not reached its report and nothing runs it: what `/audit`
+/// in that folder offers to resume.
+pub fn stopped_of(target: &Path) -> Option<String> {
+    let target = util::real_path(target);
+    let mut ids: Vec<String> = audit_folders()
+        .iter()
+        // Not one that is running — but a `running` file left by a bla that was killed is not a running audit, and
+        // skipping it meant a killed audit was never offered to resume: a new one started instead.
+        .filter(|d| !std::fs::read_to_string(d.join("running")).ok().and_then(|t| t.trim().parse::<u32>().ok()).is_some_and(alive))
+        .filter_map(|d| d.file_name())
+        .map(|n| n.to_string_lossy().to_string())
+        .collect();
     ids.sort();
-    ids.into_iter().rev().find_map(|id| State::load(&id).ok().filter(|s| s.phase < 5).map(|s| (id, s.target)))
+    ids.into_iter().rev().find(|id| State::load(id).ok().is_some_and(|s| s.phase < 5 && util::real_path(&s.target) == target))
 }
 
 /// The newest audit's progress line while one is running (or ended in the last five minutes), for the status bar.
 pub fn live() -> Option<String> {
     let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
-    for e in std::fs::read_dir(audits_dir()).ok()?.flatten() {
-        let p = e.path().join("progress");
+    for dir in audit_folders().into_iter().filter(|d| mine(d)) {
+        let p = dir.join("progress");
         if let Ok(t) = std::fs::metadata(&p).and_then(|m| m.modified()) {
             if t.elapsed().map(|d| d < Duration::from_secs(300)).unwrap_or(false) && newest.as_ref().map(|n| t > n.0).unwrap_or(true) {
                 newest = Some((t, p));
@@ -533,14 +584,15 @@ pub fn alive(pid: u32) -> bool {
 /// The audit that is running now, if any: its id and folder. One at a time, because two would share the same models
 /// and each would take twice as long, and two of the same folder would do the same work twice.
 pub fn running() -> Option<(String, String)> {
-    for e in std::fs::read_dir(audits_dir()).ok()?.flatten() {
-        let Ok(text) = std::fs::read_to_string(e.path().join("running")) else { continue };
+    for dir in audit_folders() {
+        let Ok(text) = std::fs::read_to_string(dir.join("running")) else { continue };
         let pid = text.trim().parse::<u32>().unwrap_or(0);
+        let id = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         if pid != 0 && alive(pid) {
-            let target = State::load(&e.file_name().to_string_lossy()).map(|s| s.target.display().to_string()).unwrap_or_default();
-            return Some((e.file_name().to_string_lossy().to_string(), target));
+            let target = State::load(&id).map(|s| s.target.display().to_string()).unwrap_or_default();
+            return Some((id, target));
         }
-        let _ = std::fs::remove_file(e.path().join("running"));
+        let _ = std::fs::remove_file(dir.join("running"));
     }
     None
 }
@@ -577,108 +629,6 @@ fn emit_working(dir: &Path, seen: &mut BTreeMap<String, String>) {
         emit(serde_json::json!({"type": "working_done", "key": key}));
         seen.remove(&key);
     }
-}
-
-/// Follows an audit another process runs, from its first step: its events, the models' answers and its progress
-/// as they are written, then its report. Ctrl-C asks that audit to stop (it finishes the jobs in flight); a second
-/// one only stops watching.
-fn attach(id: Option<&str>) -> Result<(), String> {
-    let id = match id {
-        Some(id) => id.to_string(),
-        None => running().map(|(id, _)| id).ok_or("No audit is running.")?,
-    };
-    let state = State::load(&id)?;
-    let dir = state.dir();
-    let owner = || std::fs::read_to_string(dir.join("running")).ok().and_then(|t| t.trim().parse::<u32>().ok()).filter(|p| alive(*p));
-    let json = JSON.load(Ordering::Relaxed);
-    if json {
-        emit(serde_json::json!({"type": "start", "id": id, "dir": state.target, "core": state.roster.core, "extra": state.roster.extra, "attached": true}));
-    } else {
-        eprintln!("Audit {id} of {}", state.target.display());
-    }
-    let stops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    {
-        let stops = stops.clone();
-        let _ = ctrlc::set_handler(move || {
-            if stops.fetch_add(1, Ordering::Relaxed) >= 1 {
-                std::process::exit(130);
-            }
-        });
-    }
-    let (mut events_at, mut outputs_at, mut last_progress, mut asked_stop) = (0usize, 0usize, String::new(), false);
-    let mut working_seen = BTreeMap::new();
-    loop {
-        let alive_owner = owner();
-        // Whole lines only: the audit may be half way through writing one.
-        let read = |name: &str, at: &mut usize| -> Vec<String> {
-            let Ok(bytes) = std::fs::read(dir.join(name)) else { return Vec::new() };
-            let fresh = &bytes[(*at).min(bytes.len())..];
-            let Some(end) = fresh.iter().rposition(|b| *b == b'\n') else { return Vec::new() };
-            *at += end + 1;
-            String::from_utf8_lossy(&fresh[..end]).lines().map(String::from).collect()
-        };
-        for line in read("events", &mut events_at) {
-            if json {
-                emit(serde_json::json!({"type": "event", "text": line}));
-            } else {
-                eprintln!("{line}");
-            }
-        }
-        for line in read("outputs.jsonl", &mut outputs_at) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
-                show_output(&v);
-            }
-        }
-        if json {
-            emit_working(&dir, &mut working_seen);
-        }
-        let p = std::fs::read_to_string(dir.join("progress")).unwrap_or_default();
-        if json && p != last_progress && !p.is_empty() {
-            emit(serde_json::json!({"type": "progress", "text": p}));
-        }
-        last_progress = p;
-        if stops.load(Ordering::Relaxed) == 1 && !asked_stop {
-            asked_stop = true;
-            if let Some(pid) = alive_owner {
-                stop_process(pid);
-            }
-            eprintln!("Stopping the audit after the jobs in flight; Ctrl-C again leaves it running.");
-        }
-        if alive_owner.is_none() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
-    let s = State::load(&id)?;
-    let report = s.dir().join("report.md");
-    match (s.phase, std::fs::read_to_string(&report)) {
-        (5, Ok(md)) => {
-            let confirmed = rules::ranked(&s.findings).len();
-            let undecided = s.findings.iter().filter(|f| rules::final_status(f) == Status::Disputed).count();
-            if json {
-                emit(serde_json::json!({"type": "done", "id": id, "report": report, "sarif": s.dir().join("report.sarif"), "confirmed": confirmed, "undecided": undecided, "reported": s.findings.len(), "markdown": md, "fix_prompt": std::fs::read_to_string(s.dir().join("fix-prompt.md")).unwrap_or_default()}));
-            } else {
-                println!("\n{confirmed} confirmed, {undecided} undecided, out of {} reported\nReport: {}\nFix prompt (paste into bla): {}", s.findings.len(), report.display(), s.dir().join("fix-prompt.md").display());
-            }
-        }
-        _ => {
-            if json {
-                emit(serde_json::json!({"type": "stopped", "id": id}));
-            } else {
-                eprintln!("The audit stopped. Carry on with: bla audit --resume {id}");
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Asks the process running an audit to stop after its jobs in flight (Ctrl-C); on Windows, where there is no
-/// Ctrl-C to send to another process, it is ended, and its state saved after each job is where it resumes.
-fn stop_process(pid: u32) {
-    #[cfg(unix)]
-    let _ = Command::new("kill").args(["-INT", &pid.to_string()]).status();
-    #[cfg(windows)]
-    let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).stdout(Stdio::null()).status();
 }
 
 fn phase(state: &Mutex<State>) -> u8 {
@@ -863,9 +813,11 @@ struct Runner {
     state: Arc<Mutex<State>>,
     cancel: Arc<AtomicBool>,
     workers: usize,
+    /// Jobs on one model at once: the `perModel` setting.
+    per_model: usize,
 }
 
-#[derive(Clone)]
+/// A model job of the audit: what the engine schedules, and the prompt it is asked.
 struct Job {
     key: String,
     label: String,
@@ -877,14 +829,99 @@ struct Job {
 /// What a job hands back: the model that did it and its answer.
 type Done = (String, String);
 
-/// A job on the way: when it started, the models working on it (each with a flag that stops it), whether a second
-/// model was already sent, and whether it has its answer.
-struct Flight {
-    job: Job,
-    started: Instant,
-    attempts: Vec<(String, Arc<AtomicBool>)>,
-    raced: bool,
-    settled: bool,
+/// The audit's side of the engine: each attempt is a read-only child bla (`ask`), and each answer is counted,
+/// shown and handed to the phase's `done`.
+struct Audit<'a> {
+    runner: &'a Runner,
+    prompts: BTreeMap<String, String>,
+    target: PathBuf,
+    logs: PathBuf,
+    total: usize,
+    finished: Mutex<usize>,
+    /// Attempts running per job: a second one is a racing copy, with its own log and live trace.
+    running: Mutex<BTreeMap<String, usize>>,
+    /// Tokens each attempt spent, until its answer is kept.
+    tokens: Mutex<BTreeMap<(String, String), u64>>,
+    done: &'a (dyn Fn(&engine::Job, Option<Done>) + Sync),
+}
+
+impl engine::Exec for Audit<'_> {
+    fn attempt(&self, job: &engine::Job, model: &str, _carry: Option<&str>, stop: &AtomicBool) -> Result<(String, u64, u64), String> {
+        let racing = {
+            let mut r = self.running.lock().unwrap();
+            let n = r.entry(job.key.clone()).or_default();
+            *n += 1;
+            *n > 1
+        };
+        // A racing copy keeps its own log and live trace, so both show in the apps.
+        let name = job.key.replace(['/', ' ', ':'], "_") + if racing { "-race" } else { "" };
+        let log = self.logs.join(format!("{name}.txt"));
+        let working = self.logs.parent().unwrap_or(&self.logs).join("working");
+        let _ = std::fs::create_dir_all(&working);
+        let live_file = working.join(format!("{name}.json"));
+        let head = serde_json::json!({"key": job.key, "label": job.label, "model": model});
+        let prompt = self.prompts.get(&job.key).map(String::as_str).unwrap_or_default();
+        let result = ask(model, prompt, &self.target, &log, None, &self.runner.cancel, stop, Some((live_file.clone(), head)));
+        let _ = std::fs::remove_file(&live_file);
+        if let Some(n) = self.running.lock().unwrap().get_mut(&job.key) {
+            *n -= 1;
+        }
+        let (answer, tokens, requests) = result?;
+        self.tokens.lock().unwrap().insert((job.key.clone(), model.to_string()), tokens);
+        Ok((answer, tokens, requests))
+    }
+
+    fn settled(&self, job: &engine::Job, result: Option<Done>) -> Vec<engine::Job> {
+        if let Some((model, answer)) = &result {
+            let tokens = self.tokens.lock().unwrap().remove(&(job.key.clone(), model.clone())).unwrap_or(0);
+            {
+                let mut s = self.runner.state.lock().unwrap();
+                s.jobs += 1;
+                s.tokens += tokens;
+            }
+            let n = {
+                let mut f = self.finished.lock().unwrap();
+                *f += 1;
+                *f
+            };
+            say(&format!("  [{n}/{}] {} · {model}", self.total, job.label));
+            {
+                let s = self.runner.state.lock().unwrap();
+                let doing = ["scanning", "mapping", "hunting", "checking", "judging", "reporting"][s.phase.min(5) as usize];
+                progress(&s, &format!("{doing} {n}/{}", self.total));
+            }
+            output(self.logs.parent().unwrap_or(&self.logs), &job.key, &job.label, model, answer);
+        }
+        (self.done)(job, result);
+        Vec::new()
+    }
+
+    fn say(&self, text: &str) {
+        say(text);
+    }
+
+    fn tell(&self, text: &str) {
+        tell_in(self.logs.parent().unwrap_or(&self.logs), text);
+    }
+
+    fn usable(&self, model: &str) -> bool {
+        !self.runner.state.lock().unwrap().unavailable.iter().any(|m| m == model)
+    }
+
+    fn failed(&self, job: &engine::Job, model: &str, error: &str) {
+        // A model that errors (down, out of quota, refusing) is set aside for the rest of the audit; the job goes
+        // back for the next one. A rate limit is not an error: the engine waits for the model instead.
+        let mut s = self.runner.state.lock().unwrap();
+        tell(&s, &format!("  {model} failed on {}: {}; it sits out the rest of the audit", job.label, util::clip(error, 160)));
+        if !s.unavailable.iter().any(|m| m == model) {
+            s.unavailable.push(model.to_string());
+            s.save();
+        }
+    }
+
+    fn skipped(&self, job: &engine::Job, why: &str) {
+        say(&format!("  skipped {}: {why}; `bla audit --resume` tries it again", job.label));
+    }
 }
 
 impl Runner {
@@ -892,215 +929,28 @@ impl Runner {
         self.state.lock().unwrap().target.clone()
     }
 
-    /// Runs jobs `workers` at a time, at most `PER_MODEL` on one model, and calls `done` with each answer as it comes.
+    /// Runs jobs `workers` at a time, at most `per_model` on one model, and calls `done` with each answer as it comes.
     /// When the queue is empty and a job has run far longer than the others, an idle model takes a copy of it: the
-    /// first answer wins and the other attempt is stopped.
-    fn run(&self, jobs: Vec<Job>, done: impl Fn(&Job, Option<Done>) + Sync) {
+    /// first answer wins and the other attempt is stopped. The scheduling is `engine::run`'s.
+    fn run(&self, jobs: Vec<Job>, done: impl Fn(&engine::Job, Option<Done>) + Sync) {
         let total = jobs.len();
-        let queue = Mutex::new(jobs.into_iter().collect::<VecDeque<Job>>());
-        let load: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
-        let finished = Mutex::new(0usize);
-        // Jobs on the way, by key, and how long the finished ones took.
-        let flights: Mutex<BTreeMap<String, Flight>> = Mutex::new(BTreeMap::new());
-        let took: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-        // Network errors in a row, and when to try again: while the connection is down every worker waits.
-        let offline: Mutex<(u32, Option<Instant>)> = Mutex::new((0, None));
-        let target = self.target();
         let logs = self.state.lock().unwrap().dir().join("logs");
-        std::thread::scope(|scope| {
-            for _ in 0..self.workers.min(total.max(1)) {
-                scope.spawn(|| loop {
-                    if self.cancel.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    if offline.lock().unwrap().1.is_some_and(|until| Instant::now() < until) {
-                        std::thread::sleep(Duration::from_millis(300));
-                        continue;
-                    }
-                    // Take the first job one of whose models has room; with none left, race a straggler.
-                    let picked = {
-                        let mut q = queue.lock().unwrap();
-                        let unavailable = self.state.lock().unwrap().unavailable.clone();
-                        let mut l = load.lock().unwrap();
-                        let mut f = flights.lock().unwrap();
-                        if q.is_empty() {
-                            if f.is_empty() {
-                                return;
-                            }
-                            let after = Duration::from_secs(rules::race_after(&took.lock().unwrap()));
-                            let race = f.values_mut().find_map(|fl| {
-                                if fl.raced || fl.settled || fl.started.elapsed() < after {
-                                    return None;
-                                }
-                                let busy: Vec<String> = fl.attempts.iter().map(|(m, _)| rules::family(m)).collect();
-                                let m = fl.job.models.iter().find(|m| {
-                                    !unavailable.contains(m) && !busy.contains(&rules::family(m)) && l.get(*m).copied().unwrap_or(0) < PER_MODEL
-                                })?;
-                                fl.raced = true;
-                                Some((fl.job.clone(), m.clone(), fl.started.elapsed()))
-                            });
-                            match race {
-                                Some((job, m, running)) => {
-                                    *l.entry(m.clone()).or_default() += 1;
-                                    let first = f[&job.key].attempts.first().map(|a| a.0.clone()).unwrap_or_default();
-                                    let s = self.state.lock().unwrap();
-                                    tell(&s, &format!("  {first} has been on {} for {} min; {m} takes it on as well, the first answer counts", job.label, running.as_secs() / 60));
-                                    Some((job, Some(m), true))
-                                }
-                                None => None,
-                            }
-                        } else {
-                            let mut found = None;
-                            for (i, job) in q.iter().enumerate() {
-                                let usable: Vec<&String> = job.models.iter().filter(|m| !unavailable.contains(m)).collect();
-                                if usable.is_empty() {
-                                    found = Some((i, None));
-                                    break;
-                                }
-                                if let Some(m) = usable.iter().find(|m| l.get(**m).copied().unwrap_or(0) < PER_MODEL) {
-                                    found = Some((i, Some((*m).clone())));
-                                    break;
-                                }
-                            }
-                            match found {
-                                Some((i, model)) => {
-                                    let job = q.remove(i).unwrap();
-                                    if let Some(m) = &model {
-                                        *l.entry(m.clone()).or_default() += 1;
-                                    }
-                                    Some((job, model, false))
-                                }
-                                None => None,
-                            }
-                        }
-                    };
-                    let Some((job, model, racing)) = picked else {
-                        std::thread::sleep(Duration::from_millis(300));
-                        continue;
-                    };
-                    let Some(model) = model else {
-                        say(&format!("  skipped {}: none of its models is available; `bla audit --resume` tries it again", job.label));
-                        done(&job, None);
-                        continue;
-                    };
-                    let beaten = Arc::new(AtomicBool::new(false));
-                    {
-                        let mut f = flights.lock().unwrap();
-                        let fl = f.entry(job.key.clone()).or_insert_with(|| Flight { job: job.clone(), started: Instant::now(), attempts: Vec::new(), raced: false, settled: false });
-                        fl.attempts.push((model.clone(), beaten.clone()));
-                    }
-                    // A racing copy keeps its own log and live trace, so both show in the apps.
-                    let name = job.key.replace(['/', ' ', ':'], "_") + if racing { "-race" } else { "" };
-                    let log = logs.join(format!("{name}.txt"));
-                    let working = logs.parent().unwrap_or(&logs).join("working");
-                    let _ = std::fs::create_dir_all(&working);
-                    let live_file = working.join(format!("{name}.json"));
-                    let head = serde_json::json!({"key": job.key, "label": job.label, "model": model});
-                    let result = ask(&model, &job.prompt, &target, &log, None, &self.cancel, &beaten, Some((live_file.clone(), head)));
-                    let _ = std::fs::remove_file(&live_file);
-                    *load.lock().unwrap().get_mut(&model).unwrap() -= 1;
-                    // Settle this attempt: was the job already answered, and is another attempt still going?
-                    let (won, others) = {
-                        let mut f = flights.lock().unwrap();
-                        let fl = f.get_mut(&job.key).expect("flight");
-                        fl.attempts.retain(|(m, _)| m != &model);
-                        let won = result.is_ok() && !fl.settled;
-                        if won {
-                            fl.settled = true;
-                            took.lock().unwrap().push(fl.started.elapsed().as_secs());
-                            for (_, b) in &fl.attempts {
-                                b.store(true, Ordering::Relaxed);
-                            }
-                        }
-                        let others = !fl.attempts.is_empty();
-                        let settled = fl.settled;
-                        if !others && (settled || result.is_err()) {
-                            f.remove(&job.key);
-                        }
-                        (won, others || settled)
-                    };
-                    match result {
-                        Ok(_) if !won => {
-                            say(&format!("  {model} finished {} too; the first answer is kept", job.label));
-                        }
-                        Ok((answer, tokens)) => {
-                            offline.lock().unwrap().0 = 0;
-                            {
-                                let mut s = self.state.lock().unwrap();
-                                s.jobs += 1;
-                                s.tokens += tokens;
-                            }
-                            let n = {
-                                let mut f = finished.lock().unwrap();
-                                *f += 1;
-                                *f
-                            };
-                            say(&format!("  [{n}/{total}] {} · {model}", job.label));
-                            {
-                                let s = self.state.lock().unwrap();
-                                let doing = ["scanning", "mapping", "hunting", "checking", "judging", "reporting"][s.phase.min(5) as usize];
-                                progress(&s, &format!("{doing} {n}/{total}"));
-                            }
-                            output(&logs.parent().unwrap_or(&logs).to_path_buf(), &job.key, &job.label, &model, &answer);
-                            done(&job, Some((model, answer)));
-                        }
-                        Err(e) if self.cancel.load(Ordering::Relaxed) => {
-                            let _ = e;
-                            return;
-                        }
-                        Err(e) if e == BEATEN => {
-                            let s = self.state.lock().unwrap();
-                            tell(&s, &format!("  another model answered {} first; {model} stops", job.label));
-                        }
-                        // The other attempt is still going (or already answered): no need to queue the job again.
-                        Err(e) if others => {
-                            let s = self.state.lock().unwrap();
-                            tell(&s, &format!("  {model} gave up on {} ({}); the other attempt goes on", job.label, util::clip(&e, 120)));
-                        }
-                        Err(e) if e == TOO_LONG || e == LOOPING => {
-                            // Hung or going in circles, not broken: only this job moves to the next model; this one
-                            // stays in the audit.
-                            let s = self.state.lock().unwrap();
-                            let why = if e == LOOPING { "kept repeating the same step" } else { "stopped answering" };
-                            tell(&s, &format!("  {model} {why} on {}; another model takes this job", job.label));
-                            drop(s);
-                            let mut job = job;
-                            job.models.retain(|m| m != &model);
-                            queue.lock().unwrap().push_back(job);
-                        }
-                        Err(e) if rules::is_network_error(&e) => {
-                            // The connection, not the model: everyone waits, the job goes back to the front with its
-                            // next model first, and nothing is lost or set aside.
-                            let mut o = offline.lock().unwrap();
-                            if o.1.is_none_or(|until| Instant::now() >= until) {
-                                o.0 += 1;
-                                let wait = rules::network_backoff(o.0);
-                                o.1 = Some(Instant::now() + Duration::from_secs(wait));
-                                let s = self.state.lock().unwrap();
-                                tell(&s, &format!("  network trouble ({}); trying again in {wait} s, nothing is lost", util::clip(&e, 120)));
-                            }
-                            drop(o);
-                            let mut job = job;
-                            job.models.retain(|m| m != &model);
-                            job.models.push(model);
-                            queue.lock().unwrap().push_front(job);
-                        }
-                        Err(e) => {
-                            // A model that errors (down, out of quota, refusing) is set aside for the rest of the audit;
-                            // the job goes back for the next one.
-                            let mut s = self.state.lock().unwrap();
-                            tell(&s, &format!("  {model} failed on {}: {}; it sits out the rest of the audit", job.label, util::clip(&e, 160)));
-                            if !s.unavailable.contains(&model) {
-                                s.unavailable.push(model.clone());
-                                s.save();
-                            }
-                            drop(s);
-                            queue.lock().unwrap().push_back(job);
-                        }
-                    }
-                });
-            }
-        });
+        let prompts = jobs.iter().map(|j| (j.key.clone(), j.prompt.clone())).collect();
+        let jobs: Vec<engine::Job> = jobs.into_iter().map(|j| engine::Job::new(j.key, j.label, j.models)).collect();
+        let exec = Audit {
+            runner: self,
+            prompts,
+            target: self.target(),
+            logs,
+            total,
+            finished: Mutex::new(0),
+            running: Mutex::new(BTreeMap::new()),
+            tokens: Mutex::new(BTreeMap::new()),
+            done: &done,
+        };
+        // One worker per job at most, as before: a lone job (the map, the plan) is never raced.
+        let limits = engine::Limits { workers: self.workers.min(total.max(1)), per_model: self.per_model, stall: None, budget_requests: None };
+        engine::run(jobs, &limits, &self.cancel, &exec);
     }
 
     fn map(&self, files: &[(String, u64)]) {
@@ -1380,7 +1230,7 @@ fn threat_text(map: &serde_json::Value) -> String {
 /// which is how a model that is down or out of quota shows.
 /// While a job runs, what its model has done so far — the files it opened and what it wrote — goes to `live`
 /// (about once a second), so the chats can show it working instead of an empty trace until it ends.
-fn ask(model: &str, prompt: &str, cwd: &Path, log: &Path, limit: Option<Duration>, cancel: &AtomicBool, beaten: &AtomicBool, live: Option<(PathBuf, serde_json::Value)>) -> Result<(String, u64), String> {
+fn ask(model: &str, prompt: &str, cwd: &Path, log: &Path, limit: Option<Duration>, cancel: &AtomicBool, beaten: &AtomicBool, live: Option<(PathBuf, serde_json::Value)>) -> Result<(String, u64, u64), String> {
     let me = util::own_exe().ok_or("Can't find bla's own program (moved or deleted by an upgrade?).")?;
     let mut cmd = Command::new(me);
     cmd.args(["--json", "--quiet", "--mode", "careful", "-m", model]);
@@ -1394,6 +1244,9 @@ fn ask(model: &str, prompt: &str, cwd: &Path, log: &Path, limit: Option<Duration
     let shared = outcome.clone();
     let looping = Arc::new(AtomicBool::new(false));
     let looping_seen = looping.clone();
+    // Each model request reports its usage once: that is how many requests the job spent.
+    let requests = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let requests_seen = requests.clone();
     let log_path = log.to_path_buf();
     let header = format!("model: {model}\n\n{prompt}\n\n---\n");
     let reader = std::thread::spawn(move || {
@@ -1406,6 +1259,9 @@ fn ask(model: &str, prompt: &str, cwd: &Path, log: &Path, limit: Option<Duration
                 text.push_str(&line);
                 text.push('\n');
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                    if v["type"] == "usage" {
+                        requests_seen.fetch_add(1, Ordering::Relaxed);
+                    }
                     if v["type"] == "tool_start" && guard.see(v["name"].as_str().unwrap_or_default(), v["summary"].as_str().unwrap_or_default()) {
                         looping_seen.store(true, Ordering::Relaxed);
                     }
@@ -1475,7 +1331,7 @@ fn ask(model: &str, prompt: &str, cwd: &Path, log: &Path, limit: Option<Duration
     }
     match (stopped, o.answer.trim().is_empty()) {
         (Some(why), _) => Err(why.to_string()),
-        (None, false) => Ok((o.answer, o.tokens)),
+        (None, false) => Ok((o.answer, o.tokens, requests.load(Ordering::Relaxed))),
         (None, true) => Err(o.errors.last().cloned().unwrap_or_else(|| util::clip(stderr.trim(), 300).to_string()).replace('\n', " ")),
     }
 }
@@ -1506,7 +1362,7 @@ fn write_report(s: &State, out: Option<&Path>) -> Result<(), String> {
     for f in confirmed.iter().filter(|_| terminal) {
         println!("  {} {:<8} {}:{}  {}", f.id, rules::settled_severity(f).name(), f.file, f.line, f.title);
     }
-    progress(s, "done, report in ~/.bla/audits");
+    progress(s, "done, report in ~/.bla/work/audit");
     let report = out.map(Path::to_path_buf).unwrap_or(dir.join("report.md"));
     if JSON.load(Ordering::Relaxed) {
         emit(serde_json::json!({"type": "done", "id": s.id, "report": report, "sarif": dir.join("report.sarif"), "confirmed": confirmed_list.len(), "undecided": disputed, "reported": s.findings.len(), "markdown": md, "fix_prompt": fix}));
@@ -1546,11 +1402,80 @@ mod tests {
         assert_eq!(lenses_for(&unit(&["a.py"], 3), &["files".into()]), ["files"]);
     }
 
+    /// An audit is that bla's own: nothing follows or stops another bla's, so those options are gone.
+    #[test]
+    fn attach_and_stop_are_gone() {
+        for gone in ["--attach", "--stop"] {
+            let why = parse(&[gone.to_string()]).err().expect("refused");
+            assert!(why.contains(&format!("Unknown option {gone}")), "{why}");
+        }
+        assert!(!USAGE.contains("--attach") && !USAGE.contains("--stop"));
+        assert!(parse(&["--resume".into(), "abc".into(), "--json".into()]).is_ok(), "what the apps use stays");
+    }
+
+    /// Audits live in work folders now; one from before is still found, and /audit in a folder offers to resume only
+    /// a stopped audit of that folder.
+    #[test]
+    fn audits_in_both_places_and_the_resume_question() {
+        let target = std::env::temp_dir().join(format!("bla-audit-target-{}", util::random_hex(6)));
+        std::fs::create_dir_all(&target).unwrap();
+        let save = |id: &str, phase: u8, root: &Path| {
+            let dir = root.join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let state = State { id: id.into(), target: target.clone(), phase, ..Default::default() };
+            std::fs::write(dir.join("state.json"), serde_json::to_string(&state).unwrap()).unwrap();
+            dir
+        };
+        let old_root = util::bla_home().join("audits");
+        let old = save(&format!("20200101-000000-{}", util::random_hex(4)), 2, &old_root);
+        let old_id = old.file_name().unwrap().to_string_lossy().to_string();
+        assert_eq!(dir_of(&old_id), old, "an audit from before is found where it is");
+        assert_eq!(stopped_of(&target).as_deref(), Some(old_id.as_str()), "a stopped audit of this folder is offered");
+        let new = State { id: "20990101-000000-new".into(), target: target.clone(), ..Default::default() };
+        assert!(new.dir().starts_with(util::bla_home().join("work").join("audit")), "a new one goes to the work folder");
+        // Finished, running, or of another folder: not offered.
+        std::fs::write(old.join("running"), std::process::id().to_string()).unwrap();
+        assert_eq!(stopped_of(&target), None, "a running audit is not offered");
+        // Left behind by a bla that was killed: the process is gone, so it is a stopped audit, and offered.
+        std::fs::write(old.join("running"), "4194000").unwrap();
+        assert_eq!(stopped_of(&target).as_deref(), Some(old_id.as_str()), "a dead pid is not a running audit");
+        std::fs::remove_file(old.join("running")).unwrap();
+        let elsewhere = std::env::temp_dir().join(format!("bla-audit-other-{}", util::random_hex(6)));
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        assert_eq!(stopped_of(&elsewhere), None);
+        let _ = std::fs::remove_dir_all(&old);
+        let _ = std::fs::remove_dir_all(&target);
+        let _ = std::fs::remove_dir_all(&elsewhere);
+    }
+
+    /// job_status reads this chat's audit: its phase, how far, what it found so far and its last steps — not another bla's.
+    #[test]
+    fn this_chats_audit_reads_as_progress() {
+        let id = format!("29990101-000000-{}", util::random_hex(4));
+        let dir = audits_dir().join(&id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = State { id: id.clone(), target: PathBuf::from("/work/app"), phase: 2, jobs: 7, ..Default::default() };
+        std::fs::write(dir.join("state.json"), serde_json::to_string(&state).unwrap()).unwrap();
+        std::fs::write(dir.join("events"), "Mapped 4 areas\nHunting in src/parser\n").unwrap();
+        std::fs::write(dir.join("owner"), "someone-else").unwrap();
+        assert!(progress_of_mine().is_none_or(|p| !p.contains(&id)), "another bla's is not this chat's");
+        std::fs::write(dir.join("owner"), token()).unwrap();
+        let p = progress_of_mine().unwrap();
+        assert!(p.contains("hunting (phase 2 of 5), 7 model jobs run, 0 findings") && p.contains("Hunting in src/parser"), "{p}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_chat_sees_each_whole_line_once() {
         let before = std::time::SystemTime::now() - Duration::from_secs(1);
         let dir = audits_dir().join(format!("test-{}", util::random_hex(4)));
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("owner"), token()).unwrap();
+        // Another bla's audit, started meanwhile: not this chat's to show.
+        let theirs = audits_dir().join(format!("test-{}", util::random_hex(4)));
+        std::fs::create_dir_all(&theirs).unwrap();
+        std::fs::write(theirs.join("owner"), "someone-else").unwrap();
+        std::fs::write(theirs.join("events"), "Audit 1/5: theirs\n").unwrap();
         std::fs::write(dir.join("events"), "Audit 1/5: mapping\nF1 high: half").unwrap();
         let mut seen = BTreeMap::new();
         let lines = |feed: Vec<Feed>| -> Vec<String> { feed.into_iter().filter_map(|f| if let Feed::Line(l) = f { Some(l) } else { None }).collect() };
@@ -1562,6 +1487,9 @@ mod tests {
         assert!(feed.contains(&Feed::Line("F1 high: half written".into())));
         assert!(feed.contains(&Feed::Output { title: "m1 · src (injection)".into(), text: "no findings".into() }));
         assert!(lines(new_events(&mut seen, before)).iter().all(|l| !l.starts_with("F1 high")));
+        assert!(!seen.keys().any(|p| p.starts_with(&theirs)), "another bla's audit is not followed");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&theirs);
     }
 
     #[test]

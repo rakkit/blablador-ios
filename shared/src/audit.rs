@@ -76,6 +76,12 @@ fn excluded_by_name(id: &str) -> bool {
     l.contains("trustllm") || l.contains("medgemma") || l.contains("vggt") || l.contains("kolibri") || id.contains(' ')
 }
 
+/// A model the audit never uses: marked excluded in the roster, or excluded by its name. A team's planner, picking
+/// models where no list is written, keeps to the same.
+pub fn excluded(id: &str) -> bool {
+    entry(id).is_some_and(|e| e.role == Role::Excluded) || excluded_by_name(id)
+}
+
 pub fn entry(id: &str) -> Option<&'static Entry> {
     ROSTER.iter().find(|e| e.id.eq_ignore_ascii_case(id))
 }
@@ -871,6 +877,13 @@ pub fn is_network_error(error: &str) -> bool {
     .any(|m| e.contains(m))
 }
 
+/// True when a job failed because the gateway refused a request over its rate limit (HTTP 429), not because the
+/// model is broken: the model is only busy for a while, so it is waited for or skipped, never set aside.
+pub fn is_rate_limit(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    ["rate limit", "rate-limit", "ratelimit", "http 429", "status code 429", "too many requests"].iter().any(|m| e.contains(m))
+}
+
 /// Seconds to wait before trying again after `failures` network errors in a row: 5, 10, 20, 40, then every 60.
 pub fn network_backoff(failures: u32) -> u64 {
     (5u64 << failures.saturating_sub(1).min(4)).min(60)
@@ -892,6 +905,14 @@ pub fn race_after(finished_secs: &[u64]) -> u64 {
 mod tests {
     use super::*;
 
+    /// What a team's planner keeps to when it picks models: the roster's exclusions and the names the audit never takes.
+    #[test]
+    fn excluded_models_are_the_rosters_and_the_names_it_never_takes() {
+        assert!(excluded("alias-fast") && excluded("alias-medgemma") && excluded("gpt-3.5-turbo"));
+        assert!(excluded("some-trustllm-checkpoint") && excluded("01 - A model - with spaces"));
+        assert!(!excluded("alias-kimi-k31-pro") && !excluded("deepseek-v4.1-flash-at-hzdr") && !excluded("alias-large"));
+    }
+
     #[test]
     fn ureq_3_network_errors_count_as_network_errors() {
         for e in ["host not found", "connection failed", "body data reading stalled", "timeout: per read", "io: Connection reset by peer"] {
@@ -900,6 +921,19 @@ mod tests {
         for e in ["bad uri: x", "too many redirects", "invalid proxy url"] {
             assert!(!is_network_error(e), "{e}");
         }
+    }
+
+    #[test]
+    fn a_refusal_over_the_rate_limit_is_not_a_broken_model() {
+        // What bla's openai plugin says on a 429, and how other layers put it.
+        for e in ["Rate limit reached for alias-fast. Try again in 30s. (Too Many Requests)", "HTTP 429: slow down", "status code 429", "429 Too Many Requests"] {
+            assert!(is_rate_limit(e), "{e}");
+        }
+        for e in ["HTTP 500: internal error", "model not found", "connection refused", "HTTP 401: invalid key", "went round in circles"] {
+            assert!(!is_rate_limit(e), "{e}");
+        }
+        // A rate limit is not a network error: the connection is fine, the model is busy.
+        assert!(!is_network_error("Rate limit reached for alias-fast. Try again in 30s."));
     }
 
     #[test]

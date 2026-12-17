@@ -61,6 +61,16 @@ pub trait Tool: Send + Sync {
     fn asks_first(&self) -> bool {
         false
     }
+    /// This call always asks first, whatever the mode but yolo, and plan mode refuses it: for a call that installs
+    /// gigabytes, which the user agrees to each time rather than once.
+    fn always_asks(&self, _args: &Value) -> bool {
+        false
+    }
+    /// Why a write with no path asks in default mode, in the tool's own words. None: the usual reason (memory and
+    /// skills change what bla remembers in every session).
+    fn ask_reason(&self, _args: &Value) -> Option<String> {
+        None
+    }
     fn run(&self, args: &Value, ctx: &ToolCtx) -> ToolOutput;
 }
 
@@ -199,12 +209,34 @@ pub struct Host {
 }
 
 impl Host {
+    /// The plugins, narrowed to what this process's agent type lets it see (nothing is narrowed in a conversation).
     pub fn new(plugins: Vec<Arc<dyn Plugin>>) -> Host {
+        Host::filtered(plugins, crate::agent_type::ToolFilter::from_env().as_ref())
+    }
+
+    /// The plugins with only the tools `filter` allows. A plugin that offers tools and has none left is not loaded
+    /// at all — its descriptions and its part of the system prompt would only cost tokens — while a plugin that
+    /// offers none (permissions, hooks, the provider, context) always stays: those are how the agent behaves, not
+    /// what it can call.
+    pub fn filtered(plugins: Vec<Arc<dyn Plugin>>, filter: Option<&crate::agent_type::ToolFilter>) -> Host {
+        let plugins: Vec<Arc<dyn Plugin>> = match filter {
+            None => plugins,
+            Some(f) => plugins
+                .into_iter()
+                .filter(|p| {
+                    // Only bla's own plugins are unloaded. An external plugin may carry the user's policy hooks
+                    // (pre_tool, post_tool, turn_end) beside its tools: it stays, with only its tools filtered.
+                    let own = crate::plugins::BUILT_IN.iter().any(|(name, _)| *name == p.name());
+                    let offered = p.tools();
+                    !own || offered.is_empty() || offered.iter().any(|t| f.allows(t.name()))
+                })
+                .collect(),
+        };
         let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
         let mut providers = Vec::new();
         let mut warnings = Vec::new();
         for plugin in &plugins {
-            for tool in plugin.tools() {
+            for tool in plugin.tools().into_iter().filter(|t| filter.is_none_or(|f| f.allows(t.name()))) {
                 if tools.iter().any(|t| t.name() == tool.name()) {
                     warnings.push(format!("{}: tool {} is already provided by another plugin", plugin.name(), tool.name()));
                 } else {
@@ -332,5 +364,38 @@ impl Host {
         for p in &self.plugins {
             p.session_end(session);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plugin with tools, named as an external one would be.
+    struct Outside(Vec<Arc<dyn Tool>>);
+    impl Plugin for Outside {
+        fn name(&self) -> &str {
+            "company-policy"
+        }
+        fn description(&self) -> &str {
+            "an external plugin"
+        }
+        fn tools(&self) -> Vec<Arc<dyn Tool>> {
+            self.0.clone()
+        }
+    }
+
+    /// A type's tool list narrows what an agent sees, but it must not take away an external plugin: those can carry the
+    /// user's policy hooks beside their tools. bla's own plugins with nothing left are unloaded; external ones stay.
+    #[test]
+    fn a_tool_list_never_unloads_an_external_plugin() {
+        let core: Arc<dyn Plugin> = Arc::new(crate::plugins::core_tools::CoreTools::new());
+        let outside: Arc<dyn Plugin> = Arc::new(Outside(crate::plugins::core_tools::CoreTools::new().tools().into_iter().take(1).collect()));
+        let only_grep = crate::agent_type::ToolFilter { allow: Some(vec!["web_search".into()]), deny: Vec::new() };
+        let host = Host::filtered(vec![core, outside], Some(&only_grep));
+        let names: Vec<&str> = host.plugins.iter().map(|p| p.name()).collect();
+        assert!(names.contains(&"company-policy"), "the external plugin stays: {names:?}");
+        assert!(!names.contains(&"core-tools"), "bla's own plugin with none of its tools allowed goes: {names:?}");
+        assert!(host.tools().is_empty(), "and none of the tools that were not allowed are offered");
     }
 }

@@ -1,0 +1,7 @@
+{
+  "units": [
+    {"id": "merge", "type": "explore", "last": true, "independent": true, "check": "evidence",
+     "goal": "Merge every reader's findings into one report: duplicates removed, each finding re-checked against the code, ordered by how much it matters."}
+  ],
+  "planner": {"types": ["explore"], "check": "evidence"}
+}

@@ -91,11 +91,20 @@ fn append(line: Value) {
     }
 }
 
-pub fn record_request(session: &str, model: &str, input: u64, output: u64) {
+/// One request: its tokens and, when it streamed, how fast — `ft`, seconds to the first word, and `tps`, output tokens a
+/// second after it — so speed is kept with what it cost, not only in the turn's memory.
+pub fn record_request(session: &str, model: &str, input: u64, output: u64, timing: Option<(std::time::Duration, std::time::Duration)>) {
     if input == 0 && output == 0 {
         return;
     }
-    append(json!({"t": now(), "type": "request", "model": model, "in": input, "out": output, "s": session}));
+    let mut row = json!({"t": now(), "type": "request", "model": model, "in": input, "out": output, "s": session});
+    if let Some((first, streaming)) = timing {
+        row["ft"] = json!((first.as_secs_f64() * 100.0).round() / 100.0);
+        if let Some(tps) = crate::speed::throughput(output, streaming) {
+            row["tps"] = json!(tps.round());
+        }
+    }
+    append(row);
 }
 
 /// A 429: this model turned us away, and this is how long it asked us to wait.
@@ -372,8 +381,21 @@ not json at all
     #[test]
     fn an_empty_request_is_not_recorded() {
         // A cancelled turn reports nothing; it should not show up as a request that cost zero.
-        let before = std::fs::read_to_string(path()).unwrap_or_default();
-        record_request("s", "m", 0, 0);
-        assert_eq!(std::fs::read_to_string(path()).unwrap_or_default(), before);
+        // Its own session name: other tests write to the same file at the same time.
+        let session = format!("s-empty-{}", crate::util::random_hex(6));
+        record_request(&session, "m", 0, 0, None);
+        let rows = std::fs::read_to_string(path()).unwrap_or_default();
+        assert!(!rows.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).any(|r| r["s"] == session.as_str()));
+    }
+
+    /// A request keeps its speed with its tokens: seconds to the first word, and output tokens a second after it.
+    #[test]
+    fn a_request_keeps_how_fast_it_was() {
+        let session = format!("s-speed-{}", crate::util::random_hex(6));
+        record_request(&session, "m", 100, 50, Some((std::time::Duration::from_millis(1234), std::time::Duration::from_secs(2))));
+        record_request(&session, "m", 100, 5, None);
+        let rows: Vec<Value> = std::fs::read_to_string(path()).unwrap().lines().filter_map(|l| serde_json::from_str(l).ok()).filter(|r: &Value| r["s"] == session.as_str()).collect();
+        assert_eq!((rows[0]["ft"].as_f64(), rows[0]["tps"].as_f64()), (Some(1.23), Some(25.0)));
+        assert!(rows[1].get("ft").is_none(), "nothing streamed, no speed");
     }
 }

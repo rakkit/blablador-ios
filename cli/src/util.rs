@@ -19,7 +19,22 @@ pub const SECRET_ENV: &[&str] = &["BLABLADOR_API_KEY", "BLA_TELEGRAM_TOKEN", "BL
 /// appends to its transcript — and a compaction inside that nested run rewrites the parent's history. A
 /// spawner that means to pass identity on sets it explicitly on the child's own command (see `child.rs`); it
 /// must never arrive by inheritance.
-pub const IDENTITY_ENV: &[&str] = &["BLA_AGENT", "BLA_ROOT", "BLA_SWARM_BOARD"];
+pub const IDENTITY_ENV: &[&str] = &[
+    "BLA_AGENT",
+    "BLA_ROOT",
+    "BLA_SWARM_BOARD",
+    "BLA_SWARM_MEMBER",
+    // A team's: its folder, the planner's role and secret, and the project whose settings its agents keep. A command an
+    // agent runs — a test suite, a build, a `bla` of its own — is none of those.
+    "BLA_TEAM_DIR",
+    "BLA_TEAM_ROLE",
+    "BLA_TEAM_KEY",
+    "BLA_PROJECT",
+    // An agent type's limits belong to the agent, not to whatever it runs.
+    "BLA_AGENT_PROFILE",
+    "BLA_AGENT_TOOLS",
+    "BLA_AGENT_DISALLOWED",
+];
 
 /// Takes the key and this process's identity off a command that is not one of our own agents.
 pub fn strip_identity(command: &mut std::process::Command) {
@@ -327,6 +342,17 @@ pub fn run(mut command: Command, input: &[u8], timeout: Duration, cancel: &Atomi
 
 /// Stops a whole process group (Unix); without `unsafe`, through kill(1). Windows has no process groups, so
 /// `taskkill /T` walks the tree of children instead: a stopped job must not leave what it started running.
+/// Asks a process group to end (SIGTERM), so a program that handles it can tidy up first. On Windows there is no
+/// such request between processes, so it is ended.
+pub fn term_group(pid: u32) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill").args(["-s", "TERM", "--", &format!("-{pid}")]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+    #[cfg(not(unix))]
+    kill_group(pid);
+}
+
 pub fn kill_group(pid: u32) {
     #[cfg(unix)]
     {
@@ -529,4 +555,15 @@ mod tests {
         assert!(y >= 2024 && (1..=12).contains(&m) && (1..=31).contains(&d));
         assert_eq!(random_hex(20).len(), 20);
     }
+}
+
+/// Whether this process speaks JSON lines (`bla --json`): how the Mac and desktop apps run it, one process per message.
+static JSON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_json(on: bool) {
+    JSON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn json() -> bool {
+    JSON.load(std::sync::atomic::Ordering::Relaxed)
 }

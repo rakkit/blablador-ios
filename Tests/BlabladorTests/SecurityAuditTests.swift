@@ -95,6 +95,24 @@ final class SecurityAuditTests: XCTestCase {
         XCTAssertTrue(trace.contains("**m2 · lib (auth)**"), trace)
     }
 
+    /// bla keeps new audits in `work/audit`; older ones in `audits` are still found, and a running audit is never
+    /// offered to resume.
+    func testAuditsInTheWorkFolderAndNoResumeOfARunningOne() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("bla-home-\(UUID().uuidString)")
+        func audit(_ path: String, phase: Int, target: String, pid: Int32? = nil) throws {
+            let d = home.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+            try JSONSerialization.data(withJSONObject: ["id": d.lastPathComponent, "phase": phase, "target": target]).write(to: d.appendingPathComponent("state.json"))
+            if let pid { try "\(pid)\n".write(to: d.appendingPathComponent("running"), atomically: true, encoding: .utf8) }
+        }
+        try audit("audits/20261201-100000-aaaa", phase: 2, target: "/old")
+        try audit("work/audit/20261202-100000-bbbb", phase: 2, target: "/new")
+        XCTAssertEqual(SecurityAudit.lastUnfinished(home: home)?.id, "20261202-100000-bbbb", "the newest, in the work folder")
+        try audit("work/audit/20261203-100000-cccc", phase: 2, target: "/running", pid: getpid())
+        XCTAssertEqual(SecurityAudit.lastUnfinished(home: home)?.id, "20261202-100000-bbbb", "a running audit is not offered")
+        XCTAssertEqual(SecurityAudit.runningAudit(home: home)?.id, "20261203-100000-cccc")
+    }
+
     func testFindsTheAuditThatIsRunning() throws {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent("bla-home-\(UUID().uuidString)")
         func audit(_ id: String, pid: Int32, target: String) throws {

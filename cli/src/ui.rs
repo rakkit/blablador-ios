@@ -23,6 +23,11 @@ pub trait Ui {
     fn tool_start(&mut self, name: &str, summary: &str);
     fn tool_end(&mut self, name: &str, output: &ToolOutput);
     fn approve(&mut self, name: &str, summary: &str, reason: &str) -> Approval;
+    /// A question that is asked every time (installing gigabytes): yes or no, with no "Always" to offer or remember.
+    /// Where only the three-way question exists, "Always" counts as yes this once.
+    fn approve_once(&mut self, name: &str, summary: &str, reason: &str) -> bool {
+        !matches!(self.approve(name, summary, reason), Approval::No)
+    }
     fn notice(&mut self, text: &str);
     fn error(&mut self, text: &str);
     fn usage(&mut self, _usage: &Usage) {}

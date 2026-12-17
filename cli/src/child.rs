@@ -9,7 +9,7 @@
 //! What differs between them stays with them: a member resumes its own session and falls back between models, a
 //! task waits for its one answer. That is a difference in how an agent is *used*, not in what an agent is.
 
-use crate::profile::Profile;
+use crate::agent_type::AgentType;
 use serde_json::Value;
 use crate::registry::Handle;
 use std::io::{BufRead, BufReader, Write};
@@ -112,7 +112,7 @@ fn parse(lines: &str) -> Outcome {
 pub struct Spec<'a> {
     pub prompt: &'a str,
     pub model: &'a str,
-    pub profile: Profile,
+    pub profile: AgentType,
     pub cwd: &'a Path,
     /// A conversation to carry on, for an agent that keeps one between wake-ups.
     pub resume: Option<&'a str>,
@@ -168,14 +168,23 @@ pub fn run_with(
         command.arg("--quiet");
     }
     command.args(spec.profile.args()).args(extra).args(["-m", spec.model]);
-    if let Some(system) = spec.system {
-        command.args(["-s", system]);
+    // The type's own instructions and the caller's, both as `-s`: the type says how this kind of agent works,
+    // the caller says what this one is for.
+    let system = [spec.profile.prompt.trim(), spec.system.unwrap_or("").trim()].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join("\n\n");
+    if !system.is_empty() {
+        command.args(["-s", &system]);
     }
     if let Some(id) = spec.resume {
         command.args(["-r", id]);
     }
     for (key, value) in spec.profile.env() {
         command.env(key, value);
+    }
+    // A team's identity is never inherited: a planner's helper would otherwise get the plan tools and post on the board
+    // as the planner, or a sub-team planner's helper its voice on the parent's board. Whoever means an agent to be on a
+    // board says so in `spec.env`.
+    for key in crate::team::never_inherited() {
+        command.env_remove(key);
     }
     for (key, value) in &spec.env {
         command.env(key, value);

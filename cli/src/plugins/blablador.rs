@@ -551,3 +551,82 @@ mod tests {
         assert!(data_url(b"%PDF-1.4").is_err());
     }
 }
+
+/// Where Blablador's token service says who a key belongs to. Its answer carries the account's rate category —
+/// internal, external, elevated… — which decides how many requests a minute each model allows. The counts
+/// themselves are never given to users, so the category is the most a client can show.
+const TOKEN_USER: &str = "https://token.blablador.fz-juelich.de/api/v1/user";
+
+/// The account's rate category, asked once per process and remembered, whatever the answer: `/status` is opened
+/// often and the service should not be asked each time.
+static GROUP: std::sync::Mutex<Option<(u64, String)>> = std::sync::Mutex::new(None);
+
+/// The Blablador group of the key in use, for `/status`. Nothing for another endpoint — the token service only knows
+/// Blablador's keys, and a key for another service must never be sent to it.
+pub fn account_group(endpoint: &str) -> Option<Result<String, String>> {
+    // Tests never reach a real account: the status page is built in tests, and this would send the user's key.
+    if cfg!(test) || endpoint.trim().trim_end_matches('/') != crate::config::DEFAULT_ENDPOINT.trim_end_matches('/') {
+        return None;
+    }
+    // Remembered per key (by a hash of it, not the key), so `/login` with another key asks again; a failure is not
+    // remembered, so the next `/status` tries again.
+    let fingerprint = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        crate::secret::api_key().unwrap_or_default().hash(&mut h);
+        h.finish()
+    };
+    if let Some((f, group)) = GROUP.lock().unwrap().clone() {
+        if f == fingerprint {
+            return Some(Ok(group));
+        }
+    }
+    let found = look_up_group();
+    if let Ok(group) = &found {
+        *GROUP.lock().unwrap() = Some((fingerprint, group.clone()));
+    }
+    Some(found)
+}
+
+fn look_up_group() -> Result<String, String> {
+    let key = crate::secret::api_key().filter(|k| !k.trim().is_empty()).ok_or("no key")?;
+    let agent = crate::http::agent(std::time::Duration::from_secs(3), Some(std::time::Duration::from_secs(3)));
+    let response = crate::http::check(agent.get(TOKEN_USER).header("Authorization", &format!("Bearer {key}")).call()).map_err(|f| match f {
+        crate::http::Failure::Status(401, _) => "the key was not accepted".to_string(),
+        crate::http::Failure::Status(code, _) => format!("the token service answered {code}"),
+        crate::http::Failure::Transport(e) => format!("the token service could not be reached ({e})"),
+    })?;
+    let body: Value = crate::http::json(response)?;
+    group_from(&body).ok_or_else(|| "the token service did not say".to_string())
+}
+
+/// `user.rate_category`, and whether it was set by hand or follows the e-mail domain.
+fn group_from(body: &Value) -> Option<String> {
+    let user = &body["user"];
+    let category = user["rate_category"].as_str().filter(|c| !c.is_empty())?;
+    Some(match user["rate_automatic"].as_bool() {
+        Some(false) => format!("{category} (set for this account)"),
+        _ => category.to_string(),
+    })
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+
+    #[test]
+    fn the_group_is_the_rate_category() {
+        assert_eq!(group_from(&serde_json::json!({"user": {"rate_category": "internal", "rate_automatic": true}})).as_deref(), Some("internal"));
+        assert_eq!(
+            group_from(&serde_json::json!({"user": {"rate_category": "elevated", "rate_automatic": false}})).as_deref(),
+            Some("elevated (set for this account)")
+        );
+        assert_eq!(group_from(&serde_json::json!({"user": {}})), None);
+    }
+
+    /// A key for another service is never sent to Blablador's token service.
+    #[test]
+    fn another_endpoint_is_not_asked() {
+        assert!(account_group("https://example.org/v1").is_none());
+    }
+}
