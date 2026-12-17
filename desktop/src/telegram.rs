@@ -318,7 +318,7 @@ pub fn qr_image(link: &str) -> Option<egui::ColorImage> {
             }
         }
     }
-    Some(egui::ColorImage { size: [side, side], pixels })
+    Some(egui::ColorImage::new([side, side], pixels))
 }
 
 #[cfg(test)]
@@ -344,7 +344,7 @@ mod tests {
     #[test]
     fn draws_a_qr_code() {
         let image = qr_image("https://t.me/potato_bot?start=abc123").unwrap();
-        assert_eq!(image.size[0], image.size[1]);
-        assert!(image.pixels.iter().any(|p| *p == egui::Color32::BLACK));
+        assert_eq!(image.resolution()[0], image.resolution()[1]);
+        assert!(image.pixels().iter().any(|p| *p == egui::Color32::BLACK));
     }
 }

@@ -1348,18 +1348,18 @@ impl App {
             for chat in self.chats.iter().filter(|c| !c.ephemeral) {
                 let busy = self.running.contains_key(&chat.id);
                 let title = if busy { format!("● {}", chat.title) } else { chat.title.clone() };
-                let response = ui.add_sized([ui.available_width(), 22.0], egui::SelectableLabel::new(self.current == Some(chat.id), title));
+                let response = ui.add_sized([ui.available_width(), 22.0], egui::Button::selectable(self.current == Some(chat.id), title));
                 if response.clicked() {
                     pick = Some(chat.id);
                 }
                 response.context_menu(|ui| {
                     if ui.button("Rename…").clicked() {
                         self.renaming = Some((chat.id, chat.title.clone()));
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui.button("Delete").clicked() {
                         delete = Some(chat.id);
-                        ui.close_menu();
+                        ui.close();
                     }
                 });
             }
@@ -1499,7 +1499,7 @@ impl App {
                     ui.separator();
                     if ui.button("Manage…").clicked() {
                         self.show_knowledge = true;
-                        ui.close_menu();
+                        ui.close();
                     }
                 });
             }
@@ -1707,7 +1707,7 @@ impl App {
             });
         }
         let busy = self.current.is_some_and(|id| self.running.contains_key(&id) || self.proof_answer.is_some_and(|(chat, _, _)| chat == id));
-        let editor_id = egui::Id::new("composer");
+        let editor_id = egui::Id::unique("composer");
         // Enter sends, Shift+Enter starts a new line.
         // The box takes Enter and Up when it has the keyboard, or when nothing has (the window is focused but no
         // field is: the composer takes the focus back later in the frame, after the keys were read, and Enter then
@@ -1723,7 +1723,7 @@ impl App {
         if focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Enter)) {
             let state = egui::TextEdit::load_state(ui.ctx(), editor_id);
             let range = state.as_ref().and_then(|s| s.cursor.char_range());
-            let (_, caret) = insert_typed(&mut self.input, range.map(|r| (r.primary.index, r.secondary.index)), "\n");
+            let (_, caret) = insert_typed(&mut self.input, range.map(|r| (r.primary.index.0, r.secondary.index.0)), "\n");
             let mut state = state.unwrap_or_default();
             state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(caret))));
             state.store(ui.ctx(), editor_id);
@@ -1768,7 +1768,7 @@ impl App {
         }
         // Typing while no text field has the keyboard goes into the composer: on Windows the window can be focused
         // with nothing inside it focused, and then every key fell on the floor.
-        let stray = !ui.ctx().wants_keyboard_input()
+        let stray = !ui.ctx().egui_wants_keyboard_input()
             && !self.show_settings
             && self.approvals.is_empty()
             && ui.input(|i| i.viewport().focused.unwrap_or(false));
@@ -1784,7 +1784,7 @@ impl App {
                 // the middle of a sentence then jumped to the end with the letter added there.
                 let state = egui::TextEdit::load_state(ui.ctx(), editor_id);
                 let range = state.as_ref().and_then(|s| s.cursor.char_range());
-                let (_, caret) = insert_typed(&mut self.input, range.map(|r| (r.primary.index, r.secondary.index)), &typed);
+                let (_, caret) = insert_typed(&mut self.input, range.map(|r| (r.primary.index.0, r.secondary.index.0)), &typed);
                 ui.memory_mut(|m| m.request_focus(editor_id));
                 let mut state = state.unwrap_or_default();
                 state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(caret))));
@@ -2317,7 +2317,7 @@ impl App {
             Ask::Command { .. } => "Run this command?".to_string(),
             Ask::Server { name, .. } => format!("Allow MCP calls to {name}?"),
         };
-        egui::Window::new(heading).id(egui::Id::new("approval")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        egui::Window::new(heading).id(egui::Id::unique("approval")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             let (text, detail, choices): (String, &str, &[(&str, Approval)]) = match &pending.ask {
                 Ask::Command { command, folder } => (
                     format!("Blablador wants to run a command for “{title}” in {folder}:"),
@@ -2495,7 +2495,7 @@ fn assistant_message(ui: &mut egui::Ui, message: &Message, cache: &mut CommonMar
         });
     }
     if !message.content.is_empty() {
-        markdown::show(ui, cache, &message.content, egui::Id::new(("answer", message.id)));
+        markdown::show(ui, cache, &message.content, egui::Id::unique(("answer", message.id)));
     }
     if let Some(status) = &message.status {
         ui.horizontal(|ui| {
@@ -2541,7 +2541,11 @@ impl eframe::App for App {
         let _ = ctx;
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // egui 0.38 hands the app the root Ui; panels attach to it, and the Context still serves
+        // windows, input and repaint requests.
+        let ctx = ui.ctx().clone();
+        let ctx = &ctx;
         // Ready to type as soon as the app opens: the window asks the system for the keyboard on its first frame,
         // and the composer takes it once the window has it (below, in the composer). Without this a window that
         // opened behind another, or before the system made it active, waited for a click.
@@ -2551,7 +2555,7 @@ impl eframe::App for App {
                 self.update_check.check(&self.runtime, ctx);
             }
         }
-        self.update_check.banner(ctx);
+        self.update_check.banner(ui);
         self.handle_events();
         self.follow_sound(ctx);
         // A mode belongs to the chat it was chosen in; another chat starts in Text.
@@ -2570,19 +2574,19 @@ impl eframe::App for App {
                 })
             });
             let counts = ctx.data_mut(|d| {
-                let c = d.get_temp_mut_or_default::<(usize, usize, usize)>(egui::Id::new("probe"));
+                let c = d.get_temp_mut_or_default::<(usize, usize, usize)>(egui::Id::unique("probe"));
                 *c = (c.0 + keys, c.1 + texts, c.2 + imes);
                 *c
             });
-            let focused = ctx.memory(|m| m.has_focus(egui::Id::new("composer")));
+            let focused = ctx.memory(|m| m.has_focus(egui::Id::unique("composer")));
             let window = ctx.input(|i| i.viewport().focused);
-            let focused = format!("{focused} focus={:?} composer_id={:?}", ctx.memory(|m| m.focused()), egui::Id::new("composer"));
+            let focused = format!("{focused} focus={:?} composer_id={:?}", ctx.memory(|m| m.focused()), egui::Id::unique("composer"));
             let _ = std::fs::write(path, format!("{}\nkeys={} text={} ime={} composer_focused={focused} window_focused={window:?}",
                 self.input, counts.0, counts.1, counts.2));
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
 
-        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         if !dropped.is_empty() {
             self.attach(dropped);
         }
@@ -2604,8 +2608,8 @@ impl eframe::App for App {
                 self.notice = Some((text, std::time::Instant::now()));
             }
         }
-        egui::SidePanel::left("chats").resizable(true).default_width(230.0).show(ctx, |ui| self.sidebar(ui));
-        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
+        egui::Panel::left("chats").resizable(true).default_size(230.0).show(ui, |ui| self.sidebar(ui));
+        egui::Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(4.0);
             self.toolbar(ui);
             if let Some(error) = self.error.clone() {
@@ -2626,8 +2630,8 @@ impl eframe::App for App {
             }
             ui.add_space(4.0);
         });
-        egui::TopBottomPanel::bottom("composer").show(ctx, |ui| self.composer(ui));
-        let actions = egui::CentralPanel::default().show(ctx, |ui| self.messages(ui)).inner;
+        egui::Panel::bottom("composer").show(ui, |ui| self.composer(ui));
+        let actions = egui::CentralPanel::default().show(ui, |ui| self.messages(ui)).inner;
         for action in actions {
             match action {
                 Action::Regenerate => self.regenerate(),
@@ -2727,7 +2731,7 @@ const SCROLLBAR: f32 = 10.0;
 /// How many rows the message box *would* take for this text at this width, at least one.
 fn wrapped_lines(ui: &egui::Ui, text: &str, width: f32) -> usize {
     let font = egui::TextStyle::Body.resolve(ui.style());
-    let galley = ui.fonts(|f| f.layout(text.to_owned(), font, ui.visuals().text_color(), width.max(40.0)));
+    let galley = ui.ctx().fonts_mut(|f| f.layout(text.to_owned(), font, ui.visuals().text_color(), width.max(40.0)));
     galley.rows.len().max(1)
 }
 
@@ -2778,9 +2782,11 @@ mod tests {
     fn rows(text: &str, width: f32) -> usize {
         let ctx = egui::Context::default();
         let mut rows = 0;
-        let _ = ctx.run(Default::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| rows = wrapped_lines(ui, text, width));
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| rows = wrapped_lines(ui, text, width));
         });
+        output.textures_delta.clear();
+        output.shapes.clear();
         rows
     }
 

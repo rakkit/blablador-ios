@@ -419,7 +419,7 @@ impl Mapper {
                     for photo in &self.photos {
                         let (rect, _) = ui.allocate_exact_size(Vec2::splat(64.0), egui::Sense::hover());
                         if let Some(t) = &photo.thumb {
-                            let size = t.size_vec2();
+                            let size = t.resolution_vec2();
                             let scale = 64.0 / size.x.max(size.y);
                             let r = egui::Rect::from_center_size(rect.center(), size * scale);
                             ui.painter().image(t.id(), r, egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
@@ -455,7 +455,7 @@ impl Mapper {
                     let obstacle = obstacle.map(|o| format!("{o:.0} cm")).unwrap_or_else(|| "none".into());
                     ui.label(format!("Photos: {frames}   ·   Unexplored edges: {edges}   ·   Obstacle ahead: {obstacle}"));
                     if let Some(map) = &self.map {
-                        let size = map.size_vec2();
+                        let size = map.resolution_vec2();
                         let scale = (ui.available_width() / size.x).min(1.0).max(0.1);
                         ui.image((map.id(), size * scale));
                     }

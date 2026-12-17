@@ -85,12 +85,12 @@ impl Update {
     }
 
     /// The banner at the top of the window, until dismissed.
-    pub fn banner(&mut self, ctx: &egui::Context) {
+    pub fn banner(&mut self, ui: &mut egui::Ui) {
         if self.dismissed {
             return;
         }
         let Some(a) = self.found.lock().unwrap().clone() else { return };
-        egui::TopBottomPanel::top("update").show(ctx, |ui| {
+        egui::Panel::top("update").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(Self::text(&a));
                 ui.hyperlink_to("Download", &a.url);

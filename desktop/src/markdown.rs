@@ -331,7 +331,7 @@ fn cell_job(ui: &egui::Ui, cell: &str, header: bool) -> egui::text::LayoutJob {
             ..Default::default()
         };
         if span.code {
-            format.background = style.visuals.code_bg_color;
+            format.background = style.visuals.code.bg_color;
         }
         if span.strike {
             format.strikethrough = egui::Stroke::new(1.0, format.color);
@@ -362,7 +362,7 @@ fn table_ui(ui: &mut egui::Ui, table: &Table, id: egui::Id) {
     // the word in two ("Registrati / on fee").
     let font = egui::FontId::proportional(14.0);
     let words: Vec<f32> = word_widths(table, |word| {
-        ui.fonts(|fonts| {
+        ui.ctx().fonts_mut(|fonts| {
             fonts
                 .layout_no_wrap(word.to_owned(), font.clone(), egui::Color32::WHITE)
                 .size()
@@ -548,13 +548,15 @@ mod tests {
             ..Default::default()
         };
         let mut rendered = 0.0;
-        let _ = ctx.run(input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 let left = ui.min_rect().left();
-                show(ui, &mut cache, text, egui::Id::new("answer"));
+                show(ui, &mut cache, text, egui::Id::unique("answer"));
                 rendered = ui.min_rect().right() - left;
             });
         });
+        output.textures_delta.clear();
+        output.shapes.clear();
         rendered
     }
 
