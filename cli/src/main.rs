@@ -3,6 +3,7 @@
 
 mod agent;
 mod audit;
+mod colours;
 mod config;
 mod context;
 mod decide;

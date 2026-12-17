@@ -117,7 +117,7 @@ jobs:
             tar czf "$name.tar.gz" "$name"
             echo "file=$name.tar.gz" >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.platform }}
           path: desktop/${{ steps.package.outputs.file }}
@@ -192,7 +192,7 @@ jobs:
             echo "file=$name.tar.gz" >> "$GITHUB_OUTPUT"
           fi
           echo "bare=$bare" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bla-${{ matrix.platform }}
           path: |
@@ -234,7 +234,7 @@ jobs:
           "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" -Q "-DVersion=$version" "-DSource=$(cygpath -w "$PWD/files")" "-DArch=${{ matrix.arch }}" "-DSuffix=${{ matrix.suffix }}" "-O$(cygpath -w "$PWD")" desktop/windows/blablador.iss
           # Also under a name without the version, so releases/latest/download/Blablador-windows-setup.exe always works.
           cp Blablador-$version-windows${{ matrix.suffix }}-setup.exe Blablador-windows${{ matrix.suffix }}-setup.exe
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows${{ matrix.suffix }}-setup
           path: Blablador-*windows${{ matrix.suffix }}-setup.exe
@@ -283,7 +283,7 @@ jobs:
           "$sdk/makeappx.exe" bundle /o /bv $version.0 /d "$(cygpath -w bundle)" /p "$(cygpath -w Blablador-$version-windows.msixbundle)"
           # What Partner Center takes: the bundle in a zip named .msixupload.
           7z a -tzip Blablador-$version-windows.msixupload Blablador-$version-windows.msixbundle >/dev/null
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: env.MSIX_NAME != ''
         with:
           name: windows-msix

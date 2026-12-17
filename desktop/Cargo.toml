@@ -1,6 +1,6 @@
 [package]
 name = "blablador"
-version = "3.23.0"
+version = "3.24.0"
 edition = "2021"
 description = "Blablador chat client for Windows and Linux"
 license = "MIT"
@@ -23,7 +23,7 @@ aes-gcm = "0.10"
 rand = "0.8"
 base64 = "0.22"
 flate2 = "1"
-directories = "5"
+directories = "6"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 rfd = "0.15"
 pdf-extract = "0.12"

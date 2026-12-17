@@ -727,6 +727,8 @@ impl Screen {
             .map(|t| t.lines().filter(|l| *l != "#V2" && !l.is_empty()).map(|l| l.replace("\\n", "\n").replace("\\\\", "\\")).collect())
             .unwrap_or_default();
         terminal::enable_raw_mode().map_err(|e| format!("terminal: {e}"))?;
+        // Before the screen's thread starts reading keys, which would swallow the terminal's answer.
+        let typed: Vec<char> = crate::colours::detect().chars().collect();
         let mut out = std::io::stdout();
         execute!(out, EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste, EnableFocusChange).map_err(|e| format!("terminal: {e}"))?;
         // Shift-Enter for a new line where the terminal can tell it apart.
@@ -740,8 +742,8 @@ impl Screen {
         }));
         let state = Arc::new(Mutex::new(State {
             items: Vec::new(),
-            input: Vec::new(),
-            cursor: 0,
+            cursor: typed.len(),
+            input: typed,
             history,
             browsing: None,
             top: None,
@@ -1549,6 +1551,16 @@ fn draw_logo(frame: &mut Frame, transcript: Rect, tick: usize) {
     }
 }
 
+/// Gives `colour` to the text that has none of its own; accents, links and highlighted code keep theirs.
+fn in_colour(mut rows: Vec<Row>, colour: Option<Color>) -> Vec<Row> {
+    if let Some(colour) = colour {
+        for span in rows.iter_mut().flat_map(|r| r.line.spans.iter_mut()) {
+            span.style.fg.get_or_insert(colour);
+        }
+    }
+    rows
+}
+
 /// The rows of one item at a width; a blank row separates items.
 fn render(item: &Item, width: usize, tick: usize) -> Vec<Row> {
     let dim = Style::default().fg(Color::DarkGray);
@@ -1562,7 +1574,7 @@ fn render(item: &Item, width: usize, tick: usize) -> Vec<Row> {
             ("  ", Style::default()),
             Style::default().add_modifier(Modifier::BOLD),
         )),
-        Kind::Answer => rows.extend(markdown(item.text.trim_matches('\n'), width, "● ", Style::default())),
+        Kind::Answer => rows.extend(in_colour(markdown(item.text.trim_matches('\n'), width, "● ", Style::default()), crate::colours::strong())),
         Kind::Message => {
             let mut w = Wrap::new(width, ("✉ ", Style::default().fg(ACCENT)), ("  ", dim));
             w.text(&item.title, Style::default().add_modifier(Modifier::BOLD));
@@ -3652,7 +3664,10 @@ fn run(state: Arc<Mutex<State>>, lines: Sender<Option<String>>, cancel: Arc<Atom
                 s.dirty = false;
                 last_tick = tick;
                 was_blinking = blink;
-                let _ = terminal.draw(|f| draw(f, &mut s, tick));
+                let _ = terminal.draw(|f| {
+                    draw(f, &mut s, tick);
+                    crate::colours::fit(f.buffer_mut());
+                });
             }
             if drawing {
                 let _ = execute!(std::io::stdout(), ratatui::crossterm::terminal::EndSynchronizedUpdate);
@@ -3762,6 +3777,19 @@ fn is_quit(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_is_written_in_the_strong_colour_and_keeps_its_accents() {
+        let white = Color::Indexed(231);
+        let md = || markdown("plain **bold** `code`\n\n### Deep\n\n| a | b |\n|---|---|\n| cell | d |", 40, "● ", Style::default());
+        let rows = in_colour(md(), Some(white));
+        let fg = |text: &str| rows.iter().flat_map(|r| &r.line.spans).find(|s| s.content.contains(text)).unwrap().style.fg;
+        for text in ["plain", "bold", "Deep", "cell"] {
+            assert_eq!(fg(text), Some(white), "{text}");
+        }
+        assert_eq!(fg("code"), Some(ACCENT));
+        assert!(in_colour(md(), None).iter().flat_map(|r| &r.line.spans).any(|s| s.style.fg.is_none()), "an unknown background changes nothing");
+    }
 
     #[test]
     fn wraps_words_and_long_words() {

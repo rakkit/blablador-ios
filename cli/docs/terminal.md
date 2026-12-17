@@ -43,6 +43,11 @@ repository (on GitHub, with `gh` installed and signed in) has an open pull reque
 with `PR#39` underlined: clicking it opens the pull request in the browser. It shows the pull request
 for the current branch, or the first open one when the branch has none.
 
+Answers are written in pure white on a dark background and pure black on a light one, whatever text colour
+the terminal profile uses. bla asks the terminal for its background when it starts; where the terminal doesn't
+say (Windows consoles, for one) it keeps the profile's colour. 24-bit colours are used when `COLORTERM` is
+`truecolor` or `24bit`, and the nearest of the 256 standard colours otherwise.
+
 ## Inside a chat
 
 Use `/help` to list commands available in this session. A plugin can add commands or be disabled.

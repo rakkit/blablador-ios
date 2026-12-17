@@ -61,7 +61,11 @@ pub struct Terminal {
 
 impl Terminal {
     pub fn new(chat: bool, show_thinking: bool) -> Terminal {
-        Terminal { chat, show_thinking, out: Style::stdout(), err: Style::stderr(), in_thinking: false, line_open: false }
+        let out = Style::stdout();
+        if out.on {
+            crate::colours::detect();
+        }
+        Terminal { chat, show_thinking, out, err: Style::stderr(), in_thinking: false, line_open: false }
     }
 
     fn side(&mut self, text: &str) {
@@ -109,7 +113,11 @@ impl Ui for Terminal {
         if self.in_thinking {
             self.close_line();
         }
-        print!("{text}");
+        if self.out.on {
+            print!("{}", crate::colours::strong_text(text));
+        } else {
+            print!("{text}");
+        }
         let _ = std::io::stdout().flush();
         self.line_open = !text.ends_with('\n');
     }

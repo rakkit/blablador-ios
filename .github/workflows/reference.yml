@@ -39,7 +39,7 @@ jobs:
         run: |
           python -m pip install -r scripts/site/check-requirements.txt
           python scripts/site/check.py build/site
-      - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         id: upload
         if: github.ref == 'refs/heads/main' && vars.PUBLISH_GENERATED_DOCS == 'true' && hashFiles('scripts/site/check.py') != ''
         with:

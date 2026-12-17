@@ -18,9 +18,12 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  blablador-review:
+  claude-review:
+    # The ruleset on main requires a check named claude-review.
     if: >
-      (github.event_name == 'pull_request' && github.event.pull_request.draft == false) ||
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.draft == false &&
+       github.event.pull_request.head.repo.full_name == github.repository) ||
       (github.event_name == 'issue_comment' &&
        github.event.issue.pull_request != null &&
        contains(github.event.comment.body, '/blablador-review') &&
@@ -49,12 +52,17 @@ jobs:
         id: blablador-review
         uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1
         with:
-          # The action requires a non-empty key; Blablador reads the bearer token.
-          anthropic_api_key: ${{ secrets.BLABLADOR_API_KEY }}
+          # Blablador accepts Authorization: Bearer and rejects x-api-key. Passing the
+          # key as anthropic_api_key would set ANTHROPIC_API_KEY, which Claude Code
+          # sends as x-api-key; the OAuth input sets CLAUDE_CODE_OAUTH_TOKEN instead.
+          claude_code_oauth_token: ${{ secrets.BLABLADOR_API_KEY }}
           # The job token instead of the Anthropic App-token OIDC exchange.
           github_token: ${{ github.token }}
           # Dependabot PRs are reviewed too, but only that bot is allowed.
           allowed_bots: 'dependabot'
+          # A fork's pull_request event gets no secrets, so forks are reviewed
+          # through /blablador-review on the conversation instead.
+          allow_fork_prs: 'true'
           # rakkit contributes without write access; the review only reads.
           allowed_non_write_users: 'rakkit'
           # The classifier calls api.anthropic.com directly, so it is skipped.
@@ -67,3 +75,4 @@ jobs:
             "Bash(gh pr view:*)" "Bash(gh pr diff:*)" "Bash(gh pr list:*)"
             "Bash(gh pr checks:*)" "Bash(gh pr comment:*)" "Bash(gh issue view:*)"
             "Bash(gh issue list:*)" "Bash(gh search:*)" "Bash(gh api:*)"
+            --disallowedTools "Bash(git push:*)" "mcp__github_file_ops"

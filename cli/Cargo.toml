@@ -1,6 +1,6 @@
 [package]
 name = "bla"
-version = "3.23.0"
+version = "3.24.0"
 edition = "2021"
 rust-version = "1.80"
 description = "Blablador on the command line: a small, fast coding agent where everything is a plugin"
@@ -17,7 +17,7 @@ ctrlc = { version = "3", features = ["termination"] }
 rpassword = "7"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 unicode-width = "0.2"
-aes-gcm = "0.10"
+aes-gcm = "0.11"
 rand = "0.8"
 base64 = "0.22"
 cpal = "0.18"
@@ -26,7 +26,11 @@ symphonia = { version = "0.6", default-features = false, features = ["mp3"] }
 ignore = "0.4"
 regex = "1"
 pulldown-cmark = { version = "0.12", default-features = false }
-qrcode = { version = "0.14", default-features = false }
+qrcode = { version = "0.15", default-features = false }
+
+# Asks the terminal for its background colour, with a time limit.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["event", "process", "termios"] }
 
 # Each system's own key store, asked for only on that system.
 [target.'cfg(target_os = "macos")'.dependencies]

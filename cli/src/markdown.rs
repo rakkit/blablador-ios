@@ -584,7 +584,8 @@ const KEYWORDS: &[&str] = &[
 
 /// A small highlighter that suits most languages: comments, strings, numbers and keywords.
 fn highlight(lang: &str, line: &str) -> Runs {
-    let plain = Style::default().fg(Color::Rgb(0x9c, 0xdc, 0xfe));
+    // Pale blue can't be read on a light background; there the code is as black as the answer around it.
+    let plain = if crate::colours::light() == Some(true) { Style::default() } else { Style::default().fg(Color::Rgb(0x9c, 0xdc, 0xfe)) };
     let keyword = Style::default().fg(Color::Rgb(0xc6, 0x78, 0xdd));
     let string = Style::default().fg(Color::Rgb(0x98, 0xc3, 0x79));
     let number = Style::default().fg(Color::Rgb(0xd1, 0x9a, 0x66));
