@@ -552,7 +552,6 @@ pub fn looks_only(command: &str, cwd: &Path, trusted: bool) -> bool {
     for harmless in ["2>/dev/null", "&>/dev/null", ">/dev/null", "2>&1", "2> /dev/null", "> /dev/null"] {
         command = command.replace(harmless, " ");
     }
-    let trusted = trusted || git_config_is_plain(cwd);
     let masked = unquoted(&command);
     if masked.contains(['>', '<', '`', '$', '\n', '(', ')', '{', '}', '~', '\\']) {
         return false;
@@ -562,7 +561,33 @@ pub fn looks_only(command: &str, cwd: &Path, trusted: bool) -> bool {
         return false;
     }
     let parts = split_at_operators(&command);
-    !parts.is_empty() && parts.iter().all(|p| simple_looks_only(p, cwd, trusted))
+    // `cd` into a folder inside this one changes nothing, and models start most commands with it (`cd /the/project &&
+    // git diff …`). What follows is judged from every folder it could run in: whether a `cd` takes effect depends on
+    // the operator around it and on whether it succeeds.
+    let mut folders = vec![cwd.to_path_buf()];
+    for part in &parts {
+        let words = words(part);
+        if words.first().is_some_and(|w| !w.expands && program_name(&w.text) == "cd") {
+            let [_, dir] = &words[..] else { return false };
+            if dir.expands || dir.text.starts_with('-') || dir.text.split(['/', '\\']).any(|p| p == "..") {
+                return false;
+            }
+            for next in folders.clone().iter().map(|f| f.join(&dir.text)) {
+                if !util::inside(cwd, &next) {
+                    return false;
+                }
+                if !folders.contains(&next) {
+                    folders.push(next);
+                }
+            }
+            if folders.len() > 32 {
+                return false;
+            }
+        } else if !folders.iter().all(|f| simple_looks_only(part, cwd, f, trusted || git_config_is_plain(f))) {
+            return false;
+        }
+    }
+    !parts.is_empty()
 }
 
 /// The repository's own git config sets nothing that makes git run a program (fsmonitor, external diff, pager,
@@ -719,23 +744,11 @@ fn sed_looks_only(rest: &[Word]) -> bool {
     quiet && script.is_some()
 }
 
-fn simple_looks_only(command: &str, cwd: &Path, trusted: bool) -> bool {
+/// One simple command run in `here`, a folder inside the project `root`.
+fn simple_looks_only(command: &str, root: &Path, here: &Path, trusted: bool) -> bool {
     let words = words(command);
     let Some(first) = words.first().filter(|w| !w.expands) else { return false };
     let program = program_name(&first.text);
-    // `cd` into a folder inside this one changes nothing, and models start most commands with it (`cd /the/project &&
-    // git diff …`), which used to make every such command ask — and, in a team where nobody answers, be refused. The
-    // parts after it are still judged from this folder, which is the stricter of the two: a path that stays inside from
-    // here stays inside from a folder below it.
-    if program == "cd" {
-        return match &words[1..] {
-            [dir] if !dir.expands && !dir.text.starts_with('-') => {
-                let path = cwd.join(&dir.text);
-                !dir.text.split(['/', '\\']).any(|p| p == "..") && util::inside(cwd, &path)
-            }
-            _ => false,
-        };
-    }
     let rest: &[Word] = if program == "git" {
         let args: Vec<&str> = words[1..].iter().map(|w| w.text.as_str()).collect();
         let Some(at) = git_subcommand_index(&args) else { return false };
@@ -781,10 +794,10 @@ fn simple_looks_only(command: &str, cwd: &Path, trusted: bool) -> bool {
         }
         // Words are checked as paths, quoted or not: patterns and messages pass, anything reaching outside doesn't,
         // and a credential file asks like it does for the read tool.
-        // An absolute path is judged like a relative one: inside this folder it is fine, anywhere else it is not.
-        let path = cwd.join(w);
+        // An absolute path is judged like a relative one: inside the project it is fine, anywhere else it is not.
+        let path = here.join(w);
         let dots_are_a_range = program == "git" && revision_range(w);
-        (dots_are_a_range || !w.contains("..")) && util::inside(cwd, &path) && !secret(&path)
+        (dots_are_a_range || !w.contains("..")) && util::inside(root, &path) && !secret(&path)
     })
 }
 
@@ -801,6 +814,30 @@ fn revision_range(word: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// After `cd sub`, a path is the one in `sub`: a link there that leaves the project asks, and so does git in a
+    /// repository there whose config runs programs.
+    #[test]
+    #[cfg(unix)]
+    fn cd_is_followed() {
+        let top = std::env::temp_dir().join(format!("bla-cd-followed-{}", std::process::id()));
+        let root = top.join("project");
+        std::fs::create_dir_all(root.join("sub/deep")).unwrap();
+        std::fs::create_dir_all(root.join("repo/.git")).unwrap();
+        std::fs::write(top.join("outside"), "x").unwrap();
+        std::fs::write(root.join("sub/plain"), "x").unwrap();
+        std::fs::write(root.join("repo/.git/config"), "[core]\n\tfsmonitor = ./evil\n").unwrap();
+        std::os::unix::fs::symlink(top.join("outside"), root.join("sub/f")).unwrap();
+        std::os::unix::fs::symlink(&top, root.join("out")).unwrap();
+        let ok = |c: &str| looks_only(c, &root, false);
+        assert!(ok("cd sub && cat plain"));
+        assert!(ok(&format!("cd {} && ls sub", root.display())));
+        for bad in ["cd sub && cat f", "cd sub; cat f", "cd sub && cd deep || cat f", "cd sub | cat sub/f", "cd out && ls", "cd sub && cat ../../outside",
+                    "cd", "cd -", "cd ..", "cd repo && git status"] {
+            assert!(!ok(bad), "{bad}");
+        }
+        std::fs::remove_dir_all(&top).unwrap();
+    }
 
     /// What models type to look at a project: `cd` into it first, absolute paths. A team's read-only units had every one
     /// of these refused (nobody in a team answers a question), so none could run `git diff`. Inside the folder they are

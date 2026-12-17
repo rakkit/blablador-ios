@@ -48,19 +48,45 @@ fn chosen(key: &str) -> Option<PathBuf> {
 /// What marks a folder as bla's own Lean install, so it can be filled and its `base/` replaced.
 const OWN_MARK: &str = ".bla-proof";
 
+/// The folders bla has made for an install, one a line. The mark alone proves nothing: a cloned repository can carry
+/// a file of that name, and setup deletes a `base/` in a folder it takes for its own.
+fn made_list() -> PathBuf {
+    util::bla_home().join("proof-folders")
+}
+
+fn is_ours(home: &Path) -> bool {
+    let real = util::real_path(home);
+    home.join(OWN_MARK).is_file() && std::fs::read_to_string(made_list()).unwrap_or_default().lines().any(|l| Path::new(l) == real)
+}
+
+/// Where an install into `dir` goes: `dir` itself when it is a folder bla made, else `bla-proof` inside it.
+fn install_target(dir: &Path) -> PathBuf {
+    if is_ours(dir) { dir.to_path_buf() } else { dir.join("bla-proof") }
+}
+
 /// The folder bla installs into when the user names one: `bla-proof` inside it, never the folder itself. Setup writes
 /// `base/`, `scratch/` and `setup.log`, and replaces a `base/` that is not finished, so writing them straight into
 /// "~/Developer" would have deleted the user's own `base`. A `bla-proof` that is there already is used only if bla
 /// made it.
 fn own_folder_in(dir: &Path) -> Result<PathBuf, String> {
-    let home = if dir.join(OWN_MARK).is_file() { dir.to_path_buf() } else { dir.join("bla-proof") };
-    let ours = home.join(OWN_MARK).is_file();
+    let home = install_target(dir);
+    let ours = is_ours(&home);
     let empty = std::fs::read_dir(&home).map(|mut d| d.next().is_none()).unwrap_or(true);
     if !ours && !empty {
         return Err(format!("{} is there already and bla did not make it, so nothing is written into it. Choose another folder.", home.display()));
     }
     std::fs::create_dir_all(&home).map_err(|e| format!("{}: {e}", home.display()))?;
     std::fs::write(home.join(OWN_MARK), "Made by bla's lean_setup: Lean's Mathlib project.\n").map_err(|e| format!("{}: {e}", home.display()))?;
+    if !ours {
+        use std::io::Write;
+        let _ = std::fs::create_dir_all(util::bla_home());
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(made_list())
+            .and_then(|mut f| f.write_all(format!("{}\n", util::real_path(&home).display()).as_bytes()))
+            .map_err(|e| format!("could not remember {}: {e}", home.display()))?;
+    }
     Ok(home)
 }
 
@@ -285,9 +311,42 @@ fn sandboxed() -> bool {
     cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").is_file() || cfg!(target_os = "linux") && which("bwrap").is_some()
 }
 
+/// The same for a project of the user's own, found from its files. Lake would run the project's lakefile, which is a
+/// program, outside the sandbox; elan would download whatever toolchain the project names.
+fn lean_env_of(base: &Path, toolchains: &Path) -> Result<(String, PathBuf), String> {
+    let named = std::fs::read_to_string(base.join("lean-toolchain")).map_err(|e| format!("{}: {e}", base.join("lean-toolchain").display()))?;
+    let named = named.trim();
+    let full = if named.contains(':') { named.to_string() } else { format!("leanprover/lean4:{named}") };
+    // elan's own folder names: leanprover/lean4:v4.20.0 is leanprover--lean4---v4.20.0.
+    let folder = full.replace('/', "--").replace(':', "---");
+    if named.is_empty() || !folder.chars().all(|c| c.is_ascii_alphanumeric() || "-_.+".contains(c)) || folder.starts_with('.') {
+        return Err(format!("{} does not name a Lean toolchain.", base.join("lean-toolchain").display()));
+    }
+    let lean = toolchains.join(folder).join("bin").join(exe("lean"));
+    if !lean.is_file() {
+        return Err(format!("The Lean toolchain {named} of {} isn't installed. `elan toolchain install {full}` installs it.", base.display()));
+    }
+    let mut built = vec![base.to_path_buf()];
+    if let Ok(packages) = std::fs::read_dir(base.join(".lake/packages")) {
+        built.extend(packages.flatten().map(|p| p.path()));
+    }
+    built.sort();
+    // Lake puts compiled files in build/lib/lean, and before 4.17 in build/lib.
+    let libs = built.iter().map(|p| p.join(".lake/build/lib")).filter(|l| l.is_dir()).map(|l| if l.join("lean").is_dir() { l.join("lean") } else { l });
+    let path = std::env::join_paths(libs).map_err(|e| e.to_string())?;
+    Ok((path.to_string_lossy().to_string(), lean))
+}
+
+fn toolchains() -> PathBuf {
+    std::env::var_os("ELAN_HOME").map(PathBuf::from).unwrap_or_else(|| util::home().join(".elan")).join("toolchains")
+}
+
 /// What `lake env` would give Lean in the Mathlib project: its library path and the toolchain's `lean`. Asked of lake
-/// outside the sandbox, since lake runs git, and kept until the project changes.
-fn lean_env() -> Result<(String, PathBuf), String> {
+/// outside the sandbox, since lake runs git, and kept until the project changes. Only bla's own project is asked so.
+fn lean_env(cancel: &AtomicBool) -> Result<(String, PathBuf), String> {
+    if let Some(theirs) = own_base() {
+        return lean_env_of(&theirs, &toolchains());
+    }
     static CACHE: Mutex<Option<(PathBuf, String, PathBuf)>> = Mutex::new(None);
     let base = base_dir();
     if let Some((b, path, lean)) = CACHE.lock().unwrap().clone() {
@@ -297,9 +356,11 @@ fn lean_env() -> Result<(String, PathBuf), String> {
     }
     let lake = lake().ok_or_else(|| missing("Lean"))?;
     let ask = |args: &[&str]| -> Result<String, String> {
-        let out = Command::new(&lake).arg("env").args(args).current_dir(&base).output().map_err(|e| format!("could not run lake: {e}"))?;
+        let mut c = Command::new(&lake);
+        c.arg("env").args(args).current_dir(&base);
+        let out = util::run(c, &[], Duration::from_secs(300), cancel).map_err(|e| format!("could not run lake: {e}"))?;
         let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if out.status.success() && !text.is_empty() {
+        if out.code == Some(0) && !text.is_empty() {
             Ok(text)
         } else {
             Err(format!("lake env in {} failed: {}", base.display(), util::clip(String::from_utf8_lossy(&out.stderr).trim(), 400)))
@@ -311,9 +372,41 @@ fn lean_env() -> Result<(String, PathBuf), String> {
     Ok((path, lean))
 }
 
+/// bwrap's arguments: an empty root with the system's libraries and what Lean needs, read only, and the scratch folder,
+/// writable. No /etc, /var, /run, /opt or home folder; no network, no IPC, no other process to signal.
+fn linux_sandbox(readable: &[PathBuf], dir: &Path) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = Vec::new();
+    let mut add = |words: &[&std::ffi::OsStr]| args.extend(words.iter().map(|w| w.to_os_string()));
+    let (bind, mask) = ("--ro-bind".as_ref(), "--tmpfs".as_ref());
+    for system in ["/usr", "/bin", "/lib", "/lib32", "/lib64", "/nix/store", "/gnu/store", "/etc/ld.so.cache"] {
+        let path = Path::new(system);
+        match std::fs::read_link(path) {
+            // /lib is usually a link to usr/lib.
+            Ok(target) => add(&["--symlink".as_ref(), target.as_os_str(), path.as_os_str()]),
+            Err(_) if path.exists() => add(&[bind, path.as_os_str(), path.as_os_str()]),
+            Err(_) => {}
+        }
+    }
+    if Path::new("/usr/local").is_dir() {
+        add(&[mask, "/usr/local".as_ref()]);
+    }
+    add(&["--dev".as_ref(), "/dev".as_ref(), "--proc".as_ref(), "/proc".as_ref(), mask, "/tmp".as_ref()]);
+    for p in readable.iter().filter(|p| p.exists()) {
+        add(&[bind, p.as_os_str(), p.as_os_str()]);
+    }
+    add(&["--bind".as_ref(), dir.as_os_str(), dir.as_os_str()]);
+    for flag in ["--unshare-net", "--unshare-ipc", "--unshare-pid", "--die-with-parent"] {
+        add(&[flag.as_ref()]);
+    }
+    args
+}
+
 /// `lean FILE` in the sandbox, `dir` the scratch folder it may write.
-fn sandboxed_lean(file: &Path, dir: &Path) -> Result<Command, String> {
-    let (lean_path, lean) = lean_env()?;
+fn sandboxed_lean(file: &Path, dir: &Path, cancel: &AtomicBool) -> Result<Command, String> {
+    let (lean_path, lean) = lean_env(cancel)?;
+    // Real paths throughout: a link on the way to one is not there in the Linux sandbox.
+    let lean = util::real_path(&lean);
+    let lean_path = std::env::join_paths(std::env::split_paths(&lean_path).map(|p| util::real_path(&p))).map_err(|e| e.to_string())?.to_string_lossy().to_string();
     let toolchain = lean.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default();
     let base = util::real_path(&base_dir());
     let readable: Vec<PathBuf> = [dir.to_path_buf(), base, util::real_path(&toolchain)]
@@ -339,20 +432,8 @@ fn sandboxed_lean(file: &Path, dir: &Path) -> Result<Command, String> {
         c.arg("-p").arg(profile).arg(&lean).arg(file);
         c
     } else {
-        // Linux: the home folder is an empty tmpfs, what Lean needs is bound back in read only, the scratch folder
-        // writable; no network, no IPC, no other process to signal.
-        let bwrap = which("bwrap").ok_or("bwrap is missing")?;
-        let mut c = Command::new(bwrap);
-        c.args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]);
-        let home = util::real_path(&util::home());
-        if home.is_dir() {
-            c.arg("--tmpfs").arg(&home);
-        }
-        for p in readable.iter().skip(1).filter(|p| p.exists()) {
-            c.arg("--ro-bind").arg(p).arg(p);
-        }
-        c.arg("--bind").arg(dir).arg(dir);
-        c.args(["--unshare-net", "--unshare-ipc", "--unshare-pid", "--die-with-parent"]);
+        let mut c = Command::new(which("bwrap").ok_or("bwrap is missing")?);
+        c.args(linux_sandbox(&readable[1..], dir));
         c.arg(&lean).arg(file);
         c.env_remove("DBUS_SESSION_BUS_ADDRESS").env_remove("XDG_RUNTIME_DIR");
         c
@@ -374,7 +455,13 @@ fn lean_run_as(source: &str, shown: &str, timeout: Duration, cancel: &AtomicBool
     let file = dir.join("Check.lean");
     std::fs::write(&file, source).map_err(|e| e.to_string())?;
     let cmd = if sandboxed() {
-        sandboxed_lean(&file, &dir)
+        sandboxed_lean(&file, &dir, cancel)
+    } else if own_base().is_some() {
+        lean_env(cancel).map(|(path, lean)| {
+            let mut c = Command::new(lean);
+            c.arg(&file).env("LEAN_PATH", path).current_dir(&dir);
+            c
+        })
     } else {
         let mut c = Command::new(lake);
         c.arg("env").arg("lean").arg(&file).current_dir(base_dir());
@@ -811,7 +898,7 @@ impl Tool for Setup {
     fn summary(&self, args: &Value) -> String {
         let folder = args["folder"].as_str().unwrap_or_default();
         match Self::action(args) {
-            "install" => format!("install Mathlib (about 5 GB to download, 7.6 GB on disk) into {}, and Lean into ~/.elan", Path::new(folder).join("bla-proof").display()),
+            "install" => format!("install Mathlib (about 5 GB to download, 7.6 GB on disk) into {}, and Lean into ~/.elan", install_target(&util::resolve(&std::env::current_dir().unwrap_or_default(), folder)).display()),
             "use" => format!("use the Mathlib project in {folder}, read only"),
             _ => "what is installed for Lean".into(),
         }
@@ -1019,6 +1106,72 @@ mod tests {
         assert!(!other.join("bla-proof").join(OWN_MARK).exists());
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&other);
+    }
+
+    /// A repository can carry the mark; only a folder bla remembers making is filled, and the question names the folder.
+    #[test]
+    fn a_mark_in_a_cloned_project_does_not_make_it_bla_s() {
+        let dir = util::real_path(&std::env::temp_dir()).join(format!("bla-dev-{}", util::random_hex(6)));
+        std::fs::create_dir_all(dir.join("base")).unwrap();
+        std::fs::write(dir.join(OWN_MARK), "mine").unwrap();
+        let asked = |d: &Path| Setup { setup: Arc::default() }.summary(&json!({"action": "install", "folder": d.to_string_lossy()}));
+        let home = dir.join("bla-proof");
+        assert!(asked(&dir).contains(&format!("{},", home.display())));
+        assert_eq!(own_folder_in(&dir).unwrap(), home);
+        assert!(asked(&home).contains(&format!("{},", home.display())), "its own, named directly: {}", asked(&home));
+        std::fs::create_dir_all(dir.join("x/bla-proof")).unwrap();
+        std::fs::write(dir.join("x/bla-proof").join(OWN_MARK), "mine").unwrap();
+        assert!(own_folder_in(&dir.join("x")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The toolchain and libraries of a user's project come from its files: nothing of the project runs.
+    #[test]
+    fn a_project_s_lean_is_found_without_lake() {
+        let dir = std::env::temp_dir().join(format!("bla-env-{}", util::random_hex(6)));
+        let (base, chains) = (dir.join("project"), dir.join("toolchains"));
+        let bin = chains.join("leanprover--lean4---v4.20.0/bin");
+        for d in [&bin, &base.join(".lake/build/lib/lean"), &base.join(".lake/packages/mathlib/.lake/build/lib/lean"), &base.join(".lake/packages/old/.lake/build/lib")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(bin.join(exe("lean")), "").unwrap();
+        let name = |n: &str| std::fs::write(base.join("lean-toolchain"), n).unwrap();
+        name("leanprover/lean4:v4.20.0\n");
+        let (path, lean) = lean_env_of(&base, &chains).unwrap();
+        assert_eq!(lean, bin.join(exe("lean")));
+        let libs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        assert_eq!(libs, [base.join(".lake/build/lib/lean"), base.join(".lake/packages/mathlib/.lake/build/lib/lean"), base.join(".lake/packages/old/.lake/build/lib")]);
+        name("v4.20.0");
+        assert!(lean_env_of(&base, &chains).is_ok());
+        for bad in ["", "../../evil", "evil/lean:v1", "a\\b"] {
+            name(bad);
+            assert!(lean_env_of(&base, &chains).is_err(), "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The Linux sandbox shows the system's programs and nothing of the machine's settings or people.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_linux_sandbox_hides_the_machine() {
+        let dir = util::real_path(&std::env::temp_dir()).join(format!("bla-box-{}", util::random_hex(6)));
+        let given = dir.join("given");
+        let scratch = dir.join("scratch");
+        std::fs::create_dir_all(&given).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(given.join("a"), "x").unwrap();
+        let run = |script: &str| {
+            let bwrap = which("bwrap")?;
+            Command::new(bwrap).args(linux_sandbox(&[given.clone()], &scratch)).args(["/bin/sh", "-c", script]).current_dir(&scratch).output().ok().map(|o| o.status.success())
+        };
+        // No bwrap, or a container that may not make namespaces: nothing to test with.
+        if run("true") == Some(true) {
+            assert_eq!(run(&format!("cat {}/a && echo x > {}/b", given.display(), scratch.display())), Some(true));
+            for hidden in ["cat /etc/hosts", "cat /etc/passwd", "ls /var", "ls /home", "ls /root", "ls /run", "ls /opt", &format!("echo x > {}/b", given.display())] {
+                assert_eq!(run(hidden), Some(false), "{hidden}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// "use" takes a Mathlib project of the user's, read only, and only one that has been built; install never picks a

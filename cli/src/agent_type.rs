@@ -39,6 +39,7 @@ pub const ENV_PROFILE: &str = "BLA_AGENT_PROFILE";
 pub const ENV_MEMORY_READONLY: &str = "BLA_MEMORY_READONLY";
 /// The tools an agent may see, comma separated; empty means all of them.
 pub const ENV_TOOLS: &str = "BLA_AGENT_TOOLS";
+const NO_TOOLS: &str = "-";
 /// The tools it may not see, comma separated, `*` at the end of a name matching any suffix.
 pub const ENV_DISALLOWED: &str = "BLA_AGENT_DISALLOWED";
 
@@ -357,7 +358,8 @@ impl AgentType {
         vec![
             (ENV_PROFILE, self.name.clone()),
             (ENV_MEMORY_READONLY, "1".to_string()),
-            (ENV_TOOLS, self.tools.as_ref().map(|t| t.join(",")).unwrap_or_default()),
+            // Empty means no list, so every tool. A type that lists none gets a name no tool has, which allows nothing.
+            (ENV_TOOLS, self.tools.as_ref().map(|t| if t.is_empty() { NO_TOOLS.to_string() } else { t.join(",") }).unwrap_or_default()),
             (ENV_DISALLOWED, self.disallowed.join(",")),
         ]
     }
@@ -372,9 +374,13 @@ pub struct ToolFilter {
 
 impl ToolFilter {
     pub fn from_env() -> Option<ToolFilter> {
+        Self::from_values(std::env::var(ENV_TOOLS).ok(), std::env::var(ENV_DISALLOWED).ok())
+    }
+
+    fn from_values(tools: Option<String>, disallowed: Option<String>) -> Option<ToolFilter> {
         let split = |v: String| -> Vec<String> { v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect() };
-        let allow = std::env::var(ENV_TOOLS).ok().map(split).filter(|v| !v.is_empty());
-        let deny = std::env::var(ENV_DISALLOWED).ok().map(split).unwrap_or_default();
+        let allow = tools.map(split).filter(|v| !v.is_empty());
+        let deny = disallowed.map(split).unwrap_or_default();
         (allow.is_some() || !deny.is_empty()).then_some(ToolFilter { allow, deny })
     }
 
@@ -412,6 +418,21 @@ mod tests {
     fn left(filter: &ToolFilter, tools: &[&str]) -> Option<Vec<String>> {
         let kept: Vec<String> = tools.iter().filter(|t| filter.allows(t)).map(|t| t.to_string()).collect();
         (tools.is_empty() || !kept.is_empty()).then_some(kept)
+    }
+
+    /// What the child reads is what the type says: no `tools` is every tool, an empty list is none.
+    #[test]
+    fn an_empty_tool_list_allows_nothing() {
+        let child = |tools: Option<Vec<String>>| {
+            let env = AgentType { tools, ..named("explore") }.env();
+            let get = |key: &str| env.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone());
+            ToolFilter::from_values(get(ENV_TOOLS), Some(String::new()))
+        };
+        assert!(child(None).is_none());
+        let none = child(Some(Vec::new())).unwrap();
+        assert!(!none.allows("bash") && !none.allows("read"));
+        let one = child(Some(vec!["read".into()])).unwrap();
+        assert!(one.allows("read") && !one.allows("bash"));
     }
 
     fn filter_of(t: &AgentType) -> ToolFilter {

@@ -486,6 +486,11 @@ impl Jobs {
         }
     }
 
+    /// Whether the first line of what `said` gives is the command. A team's is its plan's first line.
+    fn starts_with_command(job: &Job) -> bool {
+        job.log.is_some() && job.sort != Sort::Team
+    }
+
     /// Work on a thread: an agent run, or anything else that is not a shell command.
     ///
     /// `run` is given the flag that `stop` and `bash_kill` set, and a way to write into the job's output as it
@@ -521,7 +526,7 @@ impl Jobs {
         let job = list.iter().find(|j| j.id == id)?;
         let text = self.said(job);
         // The first line of a shell job's file is the command, which the page already shows above it.
-        let all: Vec<&str> = text.trim_end().lines().skip(usize::from(job.log.is_some())).collect();
+        let all: Vec<&str> = text.trim_end().lines().skip(usize::from(Self::starts_with_command(job))).collect();
         let skip = all.len().saturating_sub(lines);
         Some(all[skip..].join("\n"))
     }
@@ -725,7 +730,7 @@ impl Jobs {
             let ended = job.status();
             let tail: String = {
                 let text = self.said(job);
-                let all: Vec<&str> = text.trim_end().lines().skip(usize::from(job.log.is_some())).collect();
+                let all: Vec<&str> = text.trim_end().lines().skip(usize::from(Self::starts_with_command(job))).collect();
                 all[all.len().saturating_sub(20)..].join("\n")
             };
             let kept = job.log.as_ref().map(|p| format!("\nIts output is kept at {}.", p.display())).unwrap_or_default();
